@@ -7,11 +7,15 @@ from __future__ import annotations
 from PySide6 import QtCore, QtGui, QtWidgets
 
 from services.form_definition_loader import FormDefinition
+from dialogs.form_lookup_dialog import FormLookupDialog
+from services.form_lookup import FormLookupError, resolve_lookup_source
+from services.form_actions.form_actions import run_action
 from services.form_definition_loader import FormRegistry
 from services.form_pdf_renderer import (            # #164
     FormPdfError,
     render_form_pdf,
 )
+from services.desktop_services import open_file, DesktopOpenError  # #196
 
 
 class FormEntryWindow(QtWidgets.QDialog):
@@ -49,6 +53,7 @@ class FormEntryWindow(QtWidgets.QDialog):
         self._substitutions = substitutions or {}       # #190, 260915
         self._submit_label = submit_label               # #194, 260919
         self._widgets: dict[str, QtWidgets.QWidget] = {}
+        self._checked_message: str | None = None
 
         self.setWindowTitle(form.name)
         self.setMinimumWidth(650)
@@ -57,6 +62,11 @@ class FormEntryWindow(QtWidgets.QDialog):
         self._build_ui()
         self._load_initial_values()
         self._apply_read_only()
+
+        # #203, 261122: Initialize required-field highlighting.
+        self._update_all_required_highlights()
+
+
 
     # ------------------------------------------------------------------
     # UI construction
@@ -140,6 +150,13 @@ class FormEntryWindow(QtWidgets.QDialog):
 
 
             # ----------------------------------------------------------
+            # Form action button (presentation-only; no field ID)
+            # ----------------------------------------------------------
+            if field_type == "button":
+                form_layout.addRow(self._create_widget(field))
+                continue
+
+            # ----------------------------------------------------------
             # Normal data-entry field
             # ----------------------------------------------------------
             field_id = str(field.get("id", "")).strip()
@@ -149,6 +166,10 @@ class FormEntryWindow(QtWidgets.QDialog):
             widget = self._create_widget(field)
 
             self._widgets[field_id] = widget
+
+            # #203, 261122: Monitor required fields for changes.
+            if bool(field.get("required", False)):
+                self._connect_required_field_signal(field_id, widget)
 
             label_text = self._field_label(field)
 
@@ -207,7 +228,21 @@ class FormEntryWindow(QtWidgets.QDialog):
             if widget is None:
                 continue
 
-            if isinstance(widget, QtWidgets.QLineEdit):
+            if hasattr(widget, "_opx_action_button"):
+                continue
+
+            if hasattr(widget, "_opx_lookup_values"):
+                if isinstance(value, list):
+                    widget._opx_lookup_values = [
+                        {"code": str(item.get("code", "")),
+                         "parameters": dict(item.get("parameters") or {})}
+                        for item in value if isinstance(item, dict)
+                    ]
+                else:
+                    widget._opx_lookup_values = []
+                self._update_lookup_display(widget)
+
+            elif isinstance(widget, QtWidgets.QLineEdit):
                 widget.setText(
                     "" if value is None else str(value)
                 )
@@ -279,7 +314,15 @@ class FormEntryWindow(QtWidgets.QDialog):
 
         for widget in self._widgets.values():
 
-            if isinstance(widget, QtWidgets.QLineEdit):
+            if hasattr(widget, "_opx_action_button"):
+                widget._opx_action_button.setEnabled(False)
+
+            elif hasattr(widget, "_opx_lookup_values"):
+                widget._opx_lookup_button.setEnabled(False)
+                if widget._opx_lookup_clear_button is not None:
+                    widget._opx_lookup_clear_button.setEnabled(False)
+
+            elif isinstance(widget, QtWidgets.QLineEdit):
                 widget.setReadOnly(True)
 
             elif isinstance(widget, QtWidgets.QPlainTextEdit):
@@ -334,12 +377,155 @@ class FormEntryWindow(QtWidgets.QDialog):
 
 
     # ------------------------------------------------------------------
+    # #203, 261122: Required field highlighting
+    # ------------------------------------------------------------------
+    def _update_required_highlight(self, field_id: str) -> None:
+        """
+        Highlight an empty required field.
+
+        Required fields with no value receive a light red background
+        and darker red border. Highlighting is removed when the field
+        contains a value.
+
+        Read-only forms are never highlighted.
+        """
+        widget = self._widgets.get(field_id)
+
+        if widget is None:
+            return
+
+        # No highlighting when viewing a received form.
+        if self._read_only:
+            return
+
+        # Find the corresponding field definition.
+        field = next(
+            (
+                f for f in self.form.input.get("fields", [])
+                if str(f.get("id", "")).strip() == field_id
+            ),
+            None,
+        )
+
+        if field is None:
+            return
+
+        # Optional fields are never highlighted.
+        if not bool(field.get("required", False)):
+            return
+
+        # Use the same field-value rules as required-field validation.
+        value = self.values().get(field_id)
+
+        if isinstance(value, bool):
+            missing = False
+        else:
+            missing = (
+                value is None
+                or value == []
+                or not str(value).strip()
+            )
+
+        # Lookup fields contain a composite widget.
+        # Highlight the display field rather than the entire row.
+        target = (
+            widget._opx_lookup_display
+            if hasattr(widget, "_opx_lookup_display")
+            else widget
+        )
+
+        if missing:
+            target.setStyleSheet(
+                "background-color: #FFE6E6;"
+                "border: 2px solid #D9534F;"
+            )
+        else:
+            target.setStyleSheet("")
+
+
+    def _update_all_required_highlights(self) -> None:
+        """
+        Refresh highlighting for every required field.
+
+        Called after loading initial values or rebuilding the form.
+        """
+        if self._read_only:
+            return
+
+        for field in self.form.input.get("fields", []) or []:
+            if bool(field.get("required", False)):
+                field_id = str(field.get("id", "")).strip()
+
+                if field_id:
+                    self._update_required_highlight(field_id)
+
+
+    # ------------------------------------------------------------------
+    # #203, 261122: Connect required-field change signals
+    # ------------------------------------------------------------------
+    def _connect_required_field_signal(
+        self,
+        field_id: str,
+        widget: QtWidgets.QWidget,
+    ) -> None:
+        """
+        Update required-field highlighting whenever the operator
+        changes a field value.
+        """
+        refresh = lambda *args, fid=field_id: (
+            self._update_required_highlight(fid)
+        )
+
+        # Lookup fields use a composite widget.
+        # Selection and Clear update the display QLineEdit.
+        if hasattr(widget, "_opx_lookup_display"):
+            widget._opx_lookup_display.textChanged.connect(refresh)
+
+        elif isinstance(widget, QtWidgets.QLineEdit):
+            widget.textChanged.connect(refresh)
+
+        elif isinstance(widget, QtWidgets.QPlainTextEdit):
+            widget.textChanged.connect(refresh)
+
+        elif isinstance(widget, QtWidgets.QComboBox):
+            widget.currentIndexChanged.connect(refresh)
+
+        elif isinstance(widget, QtWidgets.QCheckBox):
+            widget.toggled.connect(refresh)
+
+        elif isinstance(widget, QtWidgets.QDateEdit):
+            widget.dateChanged.connect(refresh)
+
+        elif isinstance(widget, QtWidgets.QTimeEdit):
+            widget.timeChanged.connect(refresh)
+
+        elif hasattr(widget, "_opx_button_group"):
+            widget._opx_button_group.buttonToggled.connect(
+                lambda button, checked, fid=field_id:
+                    self._update_required_highlight(fid)
+                    if checked else None
+            )
+
+
+    # ------------------------------------------------------------------
     # Widget factory
     # ------------------------------------------------------------------
     def _create_widget(self, field: dict) -> QtWidgets.QWidget:
         field_type = str(field.get("type", "text")).strip().lower()
         hint = str(field.get("hint", "") or "")
         default = field.get("default")
+
+        if field_type == "button":
+            widget = QtWidgets.QWidget()
+            layout = QtWidgets.QHBoxLayout(widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            button = QtWidgets.QPushButton(str(field.get("label") or "Run"))
+            widget._opx_action_button = button
+            button.clicked.connect(lambda _checked=False, action=field["action"]:
+                                   self._on_form_action(action))
+            layout.addWidget(button)
+            layout.addStretch(1)
+            return widget
 
         if field_type == "text":
             widget = QtWidgets.QLineEdit()
@@ -349,6 +535,9 @@ class FormEntryWindow(QtWidgets.QDialog):
 
             if default is not None:
                 widget.setText(self._resolve_default(default))
+
+            if field.get("read_only", False):
+                widget.setReadOnly(True)
 
             return widget
 
@@ -453,6 +642,36 @@ class FormEntryWindow(QtWidgets.QDialog):
             return widget
 
 
+        if field_type == "lookup":
+            widget = QtWidgets.QWidget()
+            layout = QtWidgets.QHBoxLayout(widget)
+            layout.setContentsMargins(0, 0, 0, 0)
+            layout.setSpacing(6)
+
+            display = QtWidgets.QLineEdit()
+            display.setReadOnly(True)
+            display.setPlaceholderText("No selection")
+            button = QtWidgets.QPushButton("Select...")
+            layout.addWidget(display, 1)
+            clear_button = None
+            if field.get("clearable", False):
+                clear_button = QtWidgets.QPushButton("Clear")
+                layout.addWidget(clear_button)
+            layout.addWidget(button)
+
+            widget._opx_lookup_values = []
+            widget._opx_lookup_display = display
+            widget._opx_lookup_button = button
+            widget._opx_lookup_clear_button = clear_button
+            if clear_button is not None:
+                clear_button.clicked.connect(
+                    lambda _checked=False, w=widget: self._on_lookup_clear(w)
+                )
+            button.clicked.connect(
+                lambda _checked=False, w=widget, f=field: self._on_lookup_select(w, f)
+            )
+            return widget
+
         if field_type == "radio":
             widget = QtWidgets.QWidget()
 
@@ -500,6 +719,96 @@ class FormEntryWindow(QtWidgets.QDialog):
         )
 
 
+
+
+    @staticmethod
+    def _update_lookup_display(widget: QtWidgets.QWidget) -> None:
+        parts = []
+        for item in widget._opx_lookup_values:
+            code = str(item.get("code", ""))
+            params = item.get("parameters") or {}
+            suffix = " ".join(str(v) for v in params.values())
+            parts.append(code + (suffix if code.startswith("HX") else
+                                 (" " + suffix if suffix else "")))
+        widget._opx_lookup_display.setText("  ".join(parts))
+
+    def _on_form_action(self, action: str) -> None:
+        try:
+            result = run_action(action, self.values())
+            for field_id, value in result["updates"].items():
+                widget = self._widgets.get(field_id)
+                if isinstance(widget, QtWidgets.QLineEdit):
+                    widget.setText(str(value))
+                elif isinstance(widget, QtWidgets.QPlainTextEdit):
+                    widget.setPlainText(str(value))
+            if action == "nts_check":
+                self._checked_message = str(self.values().get("message", ""))
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Form Action", str(exc))
+
+    def _on_lookup_select(self, widget: QtWidgets.QWidget, field: dict) -> None:
+        try:
+            path = resolve_lookup_source(
+                str(field.get("source", "")), form_path=self.form.source_path
+            )
+            dialog = FormLookupDialog(
+                path,
+                multiple=bool(field.get("multiple", False)),
+                selected=widget._opx_lookup_values,
+                parent=self,
+            )
+        except (FormLookupError, ValueError, OSError) as exc:
+            QtWidgets.QMessageBox.warning(self, "Lookup", str(exc))
+            return
+
+        if dialog.exec() == QtWidgets.QDialog.DialogCode.Accepted:
+            selected = dialog.selected_values()
+            widget._opx_lookup_values = selected
+            self._update_lookup_display(widget)
+
+            # Optional generic lookup-to-text insertion. The lookup field
+            # remains populated; Clear affects only the lookup selection.
+            target_id = str(field.get("insert_into") or "").strip()
+            if target_id and selected:
+                target = self._widgets.get(target_id)
+                suffix = str(field.get("insert_suffix") or "")
+                pieces = []
+                for item in selected:
+                    code = str(item.get("code") or "").strip()
+                    params = item.get("parameters") or {}
+                    if params:
+                        code += " " + " ".join(str(v) for v in params.values())
+                    if code:
+                        pieces.append(code + suffix)
+                addition = " ".join(pieces)
+                if addition:
+                    if isinstance(target, QtWidgets.QPlainTextEdit):
+                        existing = target.toPlainText()
+                        separator = " " if existing and not existing[-1].isspace() else ""
+                        target.setPlainText(existing + separator + addition + " ")
+                    elif isinstance(target, QtWidgets.QLineEdit):
+                        existing = target.text()
+                        separator = " " if existing and not existing[-1].isspace() else ""
+                        target.setText(existing + separator + addition + " ")
+                    else:
+                        QtWidgets.QMessageBox.warning(
+                            self, "Lookup", f"Insert target '{target_id}' is not a text field."
+                        )
+                        return
+                    self._invalidate_check()
+
+    def _on_lookup_clear(self, widget: QtWidgets.QWidget) -> None:
+        """Clear the lookup selection without altering any inserted text."""
+        widget._opx_lookup_values = []
+        self._update_lookup_display(widget)
+
+    def _invalidate_check(self) -> None:
+        """Invalidate an NTS CHECK when message text is changed by a lookup."""
+        self._checked_message = None
+        check = self._widgets.get("check")
+        if isinstance(check, QtWidgets.QLineEdit):
+            check.clear()
+
     # ------------------------------------------------------------------
     # Defaults
     # ------------------------------------------------------------------
@@ -545,7 +854,16 @@ class FormEntryWindow(QtWidgets.QDialog):
             if widget is None:
                 continue
 
-            if isinstance(widget, QtWidgets.QLineEdit):
+            if hasattr(widget, "_opx_action_button"):
+                continue
+
+            if hasattr(widget, "_opx_lookup_values"):
+                value = [
+                    {"code": item["code"], "parameters": dict(item["parameters"])}
+                    for item in widget._opx_lookup_values
+                ]
+
+            elif isinstance(widget, QtWidgets.QLineEdit):
                 value = widget.text().strip()
 
             elif isinstance(widget, QtWidgets.QPlainTextEdit):
@@ -615,7 +933,7 @@ class FormEntryWindow(QtWidgets.QDialog):
             if isinstance(value, bool):
                 continue
 
-            if value is None or not str(value).strip():
+            if value is None or value == [] or not str(value).strip():
                 missing.append(self._field_label(field))
 
         return missing
@@ -717,19 +1035,17 @@ class FormEntryWindow(QtWidgets.QDialog):
             )
             return
 
-        opened = QtGui.QDesktopServices.openUrl(
-            QtCore.QUrl.fromLocalFile(
-                str(pdf_path)
-            )
-        )
+        # #196, 261123: Open PDF using a clean system environment.
+        try:
+            open_file(pdf_path)
 
-        if not opened:
+        except DesktopOpenError as exc:
             QtWidgets.QMessageBox.warning(
                 self,
                 "Show in PDF",
                 "The PDF preview was created successfully, "
                 "but OutpostX could not open it.\n\n"
-                f"{pdf_path}",
+                f"{exc}",
             )
 
 
@@ -746,6 +1062,15 @@ class FormEntryWindow(QtWidgets.QDialog):
             return
 
         values = self.values()
+        # CHECK is a deliberate operator action. Do not submit stale CHECK data.
+        if any(f.get("action") == "nts_check" for f in self.form.input.get("fields", [])):
+            if self._checked_message != str(values.get("message", "")):
+                self._on_form_action("nts_check")
+                QtWidgets.QMessageBox.information(
+                    self, "CHECK Updated",
+                    "Message text and CHECK have been updated. Please review and press Create Message again.")
+                return
+            values = self.values()
 
         self.messageRequested.emit(self.form, values)
         self.accept()
@@ -789,12 +1114,15 @@ class FormEntryWindow(QtWidgets.QDialog):
             QtWidgets.QWidget().setLayout(old_layout)
 
         self._widgets = {}
+        self._checked_message = None
         self._initial_values = values
 
         self._build_ui()
         self._load_initial_values()
-        self._apply_read_only()        
+        self._apply_read_only()
 
+        # #203, 261122: Initialize required-field highlighting.
+        self._update_all_required_highlights()
 
     def _clear_layout(
         self,

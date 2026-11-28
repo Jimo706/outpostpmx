@@ -11,6 +11,10 @@ from datetime import datetime
 from PySide6 import QtWidgets, QtCore, QtGui
 from services.message_service import MessagePayload, TransportMeta
 
+# #160, 261124
+from widgets.link_text_edit import LinkTextEdit
+from services.desktop_services import open_url, DesktopOpenError
+
 # P132
 from services.message_settings import (
     load_message_settings,
@@ -249,7 +253,9 @@ class MessageEditorWidget(QtWidgets.QWidget):
         root.addWidget(self.grpMeta)
 
         # Body
-        self.txtBody = QtWidgets.QTextEdit()
+        # self.txtBody = QtWidgets.QTextEdit()  # #160, 261124
+        # LinkTextEdit inherits from QTextEdit, all the existing methods and properties remain available.
+        self.txtBody = LinkTextEdit()           # #160, 261124
         # 260429: Set Message text for monospace font 
         body_font = QtGui.QFont("Consolas", 10)
         body_font.setStyleHint(QtGui.QFont.StyleHint.Monospace)
@@ -291,6 +297,10 @@ class MessageEditorWidget(QtWidgets.QWidget):
 
         # body change tracking
         self.txtBody.textChanged.connect(self._mark_dirty)
+
+        # #160, 261124: Clickable URLs
+        self.txtBody.link_clicked.connect(self._on_link_clicked)
+
         # 260514, P134
         # adds validation check ot more than body text field
         self.cbBbs.currentTextChanged.connect(self._mark_dirty)
@@ -303,6 +313,31 @@ class MessageEditorWidget(QtWidgets.QWidget):
         self.chkUrgent.toggled.connect(self._mark_dirty)
         self.chkReqDeliv.toggled.connect(self._mark_dirty)
         self.chkBase64.toggled.connect(self._mark_dirty)
+
+
+    def _on_link_clicked(self, url: str) -> None:
+        """
+        #160, 261125
+        Open an activated URL using the operating system's
+        default web browser.
+
+        LinkTextEdit determines whether the user action
+        qualifies as a valid URL activation.
+
+        This method has two responsibilities:
+        - Call the desktop services function to launch the browser.
+        - Present a standard Qt warning dialog if the launch fails.
+        """
+
+        try:
+            open_url(url)
+
+        except DesktopOpenError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Open URL Failed",
+                str(exc),
+            )
 
 
     # ---------- MODE & PAYLOAD ----------
@@ -326,6 +361,8 @@ class MessageEditorWidget(QtWidgets.QWidget):
             w.setEnabled(not is_view)
 
         self.txtBody.setReadOnly(is_view)
+        self.txtBody.set_links_enabled(is_view or is_comp)  # #160, 261125
+
         self.btnSend.setVisible(is_comp)
         self.btnSave.setVisible(is_comp)
         self.btnAddSignature.setVisible(is_comp)
@@ -694,7 +731,7 @@ class MessageEditorWidget(QtWidgets.QWidget):
 
             if current_subject:
                 self.edSubject.setText(
-                    f"{subject_prefix}{current_subject}"        # 260828, removed "} {" space
+                    f"{subject_prefix} {current_subject}"        # #80, put space back.  260828, removed "} {" space
                 )
             else:
                 self.edSubject.setText(subject_prefix)

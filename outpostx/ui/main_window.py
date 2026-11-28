@@ -37,7 +37,7 @@ from services.form_definition_loader import (           # #164
     FormDefinition,
     FormRegistry,
 )
-from services.form_transport import render_form_body    # #164
+from services.form_output import render_form_output  # #190, NTS Step 7C
 from services.form_substitutions import build_form_substitutions   # #190, 260915
 from services.tool_config import (                      # #171
     ToolConfigError,
@@ -1085,7 +1085,8 @@ class MainWindow(QtWidgets.QMainWindow):
         and open the standard Message Form for packet addressing.
         """
         try:
-            body = render_form_body(form, values)
+            subject = self._resolve_form_subject(form, values)
+            output = render_form_output(form, values, default_subject=subject)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(
                 self,
@@ -1097,8 +1098,6 @@ class MainWindow(QtWidgets.QMainWindow):
         # The served-agency Subject becomes the initial Outpost subject.
         # MessageFormWindow remains responsible for normal Outpost envelope
         # defaults such as BBS, From, To, MID settings, etc.
-        subject = self._resolve_form_subject(form, values)
-
         active_bbs = self.system_config.get_active_bbs()
 
         bbs_name = ""
@@ -1116,10 +1115,10 @@ class MainWindow(QtWidgets.QMainWindow):
         payload = MessagePayload(
             bbs_name=bbs_name,
             from_call=from_call,
-            to_call="",
-            subject=subject,
-            body=body,
-            type="private",
+            to_call=output.to_call,
+            subject=output.subject,
+            body=output.body,
+            type=output.message_type,
             urgent=False,
             req_delivery_rcpt=False,
             req_read_rcpt=False,

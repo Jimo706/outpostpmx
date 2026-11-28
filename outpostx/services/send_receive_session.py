@@ -2032,6 +2032,29 @@ class SendReceiveSession:
                 except Exception:
                     skip_my_buls = bool(getattr(bbs, "skip_my_bulletins", False))
 
+            # NTS option: skip NTS messages I originated
+            skip_my_nts = False
+            if cat == "NTS":
+                try:
+                    skip_my_nts = bool(int(getattr(bbs, "skip_my_nts", 0) or 0))
+                except Exception:
+                    skip_my_nts = bool(getattr(bbs, "skip_my_nts", False))
+
+            # print("**TEST: ", getattr(bbs, "skip_my_bulletins", 0))
+
+            """  #80
+            if cat == "NTS":
+                try:
+                    skip_my_nts = bool(int(getattr(bbs, "skip_my_nts", 0) or 0))
+                except Exception:
+                    skip_my_nts = bool(getattr(bbs, "skip_my_nts", False))
+
+            print("**TEST: CAT =", cat,
+                "NTS =", getattr(bbs, "skip_my_nts", "MISSING"),
+                "BUL =", getattr(bbs, "skip_my_bulletins", "MISSING"),
+                "skip_my_nts =", skip_my_nts)            
+            """
+
             # for each accomulated command... 
             for cmd in cmds:
                 cmd = str(cmd).strip()
@@ -2129,12 +2152,13 @@ class SendReceiveSession:
                                 continue
 
                         # Per-category selection policy:
-                        # - PRIVATE/NTS:    usually only if TO matches my_calls
-                        # - WL2K exception: LM rows do not include a TO field; the mailbox itself
-                        #                   is already scoped to the logged-in user, so accept PRIVATE/NTS rows.
-                        # - BULLETIN:       selection depends on list command; no TO filter here
+                        # - PRIVATE:  retrieve only messages addressed to one of our callsigns.
+                        # - BULLETIN: retrieve all listed messages, subject to bulletin options.
+                        # - NTS:      retrieve all listed traffic, regardless of destination.
+                        # - WL2K exception: LM rows do not include a TO field.
 
-                        if cat in ("PRIVATE", "NTS"):
+                        # PRIVATE: retrieve only messages addressed to this station
+                        if cat == "PRIVATE":
                             if spec_id != "wl2k":
                                 to_field = str((r.get("to") or "")).strip()
                                 if my_calls and not _to_matches_my_calls(to_field, my_calls):
@@ -2143,9 +2167,22 @@ class SendReceiveSession:
                         # BULLETIN: skip my own bulletins if configured
                         if cat == "BULLETIN" and skip_my_buls:
                             from_field = str((r.get("from") or "")).strip()
-                            # match like your other call compares (case-insensitive, ignore SSID nuances if needed)
                             if my_calls and any(from_field.upper() == c.upper() for c in my_calls):
                                 continue
+
+                        # NTS: skip my own traffic if configured
+                        if cat == "NTS" and skip_my_nts:
+                            from_field = str((r.get("from") or "")).strip()
+
+                            """
+                            print("**NTS TEST:",
+                                "FROM =", from_field,
+                                "MY_CALLS =", my_calls)
+                            """
+
+                            if my_calls and any(from_field.upper() == c.upper() for c in my_calls):
+                                continue
+
 
                         ids.append(msgno)
                         listing_row_by_id[msgno] = r

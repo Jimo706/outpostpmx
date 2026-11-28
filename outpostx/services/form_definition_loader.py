@@ -19,6 +19,8 @@ SUPPORTED_FIELD_TYPES = {
     "checkbox",
     "radio",
     "select",
+    "lookup",
+    "button",
     "section",
 }
 
@@ -244,6 +246,13 @@ class FormRegistry:
             #
             # It does not require id, wire_id, required, etc.
             # ----------------------------------------------------------
+            if field_type == "button":
+                if not isinstance(field.get("label"), str) or not field["label"].strip():
+                    raise FormDefinitionError(f"Button #{index} requires a label.")
+                if field.get("action") not in ("nts_check",):
+                    raise FormDefinitionError(f"Button #{index} has unknown action '{field.get('action')}'.")
+                continue
+
             if field_type == "section":
                 label = field.get("label")
 
@@ -326,6 +335,13 @@ class FormRegistry:
                         )
 
                     seen_option_values.add(value)
+
+            if field_type == "lookup":
+                source = field.get("source")
+                if not isinstance(source, str) or not source.strip():
+                    raise FormDefinitionError(
+                        f"Field '{field_id}' of type 'lookup' must define a non-empty 'source'."
+                    )
 
             # ----------------------------------------------------------
             # Wire ID

@@ -1,0 +1,499 @@
+{
+  "entries": [
+    {
+      "code": "ARL ONE",
+      "category": "Emergency",
+      "description": "Everyone safe here. Please don't worry."
+    },
+    {
+      "code": "ARL TWO",
+      "category": "Emergency",
+      "description": "Coming home as soon as possible."
+    },
+    {
+      "code": "ARL THREE",
+      "category": "Emergency",
+      "description": "Am in <Hospital Name> hospital. Receiving excellent care and recovering fine."
+    },
+    {
+      "code": "ARL FOUR",
+      "category": "Emergency",
+      "description": "Only slight property damage here. Do not be concerned about disaster reports."
+    },
+    {
+      "code": "ARL FIVE",
+      "category": "Emergency",
+      "description": "Am moving to new location. Send no further mail or communication. Will inform you of new address when relocated."
+    },
+    {
+      "code": "ARL SIX",
+      "category": "Emergency",
+      "description": "Will contact you as soon as possible."
+    },
+    {
+      "code": "ARL SEVEN",
+      "category": "Emergency",
+      "description": "Please reply by Amateur Radio through the amateur delivering this message. This is a free public service."
+    },
+    {
+      "code": "ARL EIGHT",
+      "category": "Emergency",
+      "description": "Need additional <Equipment Type> mobile or portable equipment for immediate emergency use."
+    },
+    {
+      "code": "ARL NINE",
+      "category": "Emergency",
+      "description": "Additional <Operator Type> radio operators needed to assist with emergency at this location."
+    },
+    {
+      "code": "ARL TEN",
+      "category": "Emergency",
+      "description": "Please contact <Name>. Advise to standby and provide further emergency information, instructions or assistance."
+    },
+    {
+      "code": "ARL ELEVEN",
+      "category": "Emergency",
+      "description": "Establish Amateur Radio emergency communications with <Name/Call Sign> on <Frequency> MHz."
+    },
+    {
+      "code": "ARL TWELVE",
+      "category": "Emergency",
+      "description": "Anxious to hear from you. No word in some time. Please contact me as soon as possible."
+    },
+    {
+      "code": "ARL THIRTEEN",
+      "category": "Emergency",
+      "description": "Medical emergency situation exits here."
+    },
+    {
+      "code": "ARL FOURTEEN",
+      "category": "Emergency",
+      "description": "Situation here becoming critical. Losses and damage from <Event Name> increasing."
+    },
+    {
+      "code": "ARL FIFTEEN",
+      "category": "Emergency",
+      "description": "Please advise your condition and what help is needed."
+    },
+    {
+      "code": "ARL SIXTEEN",
+      "category": "Emergency",
+      "description": "Property damage very severe in this area."
+    },
+    {
+      "code": "ARL SEVENTEEN",
+      "category": "Emergency",
+      "description": "REACT communications services also available. Establish REACT communication with <Name> on channel <Channel Number>."
+    },
+    {
+      "code": "ARL EIGHTEEN",
+      "category": "Emergency",
+      "description": "Please contact me as soon as possible at <address/phone>."
+    },
+    {
+      "code": "ARL NINETEEN",
+      "category": "Emergency",
+      "description": "Request health and welfare report on <Name, address, telephone number>."
+    },
+    {
+      "code": "ARL TWENTY",
+      "category": "Emergency",
+      "description": "Temporarily stranded. Will need some assistance. Please contact me at <telephone number>."
+    },
+    {
+      "code": "ARL TWENTY ONE",
+      "category": "Emergency",
+      "description": "Search and Rescue assistance is needed by local authorities here. Advise availability."
+    },
+    {
+      "code": "ARL TWENTY TWO",
+      "category": "Emergency",
+      "description": "Need accurate information on the extent and type of conditions now existing at your location. Please furnish this information and reply without delay."
+    },
+    {
+      "code": "ARL TWENTY THREE",
+      "category": "Emergency",
+      "description": "Report at once the accessibility and best way to reach your location."
+    },
+    {
+      "code": "ARL TWENTY FOUR",
+      "category": "Emergency",
+      "description": "Evacuation of residents from this area urgently needed. Advise plans for help."
+    },
+    {
+      "code": "ARL TWENTY FIVE",
+      "category": "Emergency",
+      "description": "Furnish as soon as possible the weather conditions at your location."
+    },
+    {
+      "code": "ARL TWENTY SIX",
+      "category": "Emergency",
+      "description": "Help and care for evacuation of sick and injured from this location needed at once."
+    },
+    {
+      "code": "ARL TWENTY SEVEN",
+      "category": "Emergency",
+      "description": "I am safe and well."
+    },
+    {
+      "code": "ARL TWENTY EIGHT",
+      "category": "Emergency",
+      "description": "Household safe and well."
+    },
+    {
+      "code": "ARL TWENTY NINE",
+      "category": "Emergency",
+      "description": "Currently at shelter."
+    },
+    {
+      "code": "ARL THIRTY",
+      "category": "Emergency",
+      "description": "Currently at home."
+    },
+    {
+      "code": "ARL THIRTY ONE",
+      "category": "Emergency",
+      "description": "Currently at family/friend's house."
+    },
+    {
+      "code": "ARL THIRTY TWO",
+      "category": "Emergency",
+      "description": "Currently at hotel."
+    },
+    {
+      "code": "ARL THIRTY THREE",
+      "category": "Emergency",
+      "description": "Safe but moving to a safer location."
+    },
+    {
+      "code": "ARL THIRTY FOUR",
+      "category": "Emergency",
+      "description": "Evacuating to a shelter."
+    },
+    {
+      "code": "ARL THIRTY FIVE",
+      "category": "Emergency",
+      "description": "Evacuating to family member / friend's house."
+    },
+    {
+      "code": "ARL THIRTY SIX",
+      "category": "Emergency",
+      "description": "Evacuating and safe."
+    },
+    {
+      "code": "ARL THIRTY SEVEN",
+      "category": "Emergency",
+      "description": "At home and plan to remain here."
+    },
+    {
+      "code": "ARL THIRTY EIGHT",
+      "category": "Emergency",
+      "description": "Will contact you when able."
+    },
+    {
+      "code": "ARL THIRTY NINE",
+      "category": "Emergency",
+      "description": "All communications are down."
+    },
+    {
+      "code": "ARL FORTY",
+      "category": "Emergency",
+      "description": "Share this message with others."
+    },
+    {
+      "code": "ARL FORTY ONE",
+      "category": "Emergency",
+      "description": "Received your message <number> for <addressee> from <station> on <date> <time>. Relayed / delivered to <station> on <date> <time> via <net/method>."
+    },
+    {
+      "code": "ARL FORTY TWO",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL FORTY THREE",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL FORTY FOUR",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL FORTY FIVE",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL SEVENTY ONE",
+      "category": "Emergency",
+      "description": "Order wire net established on <frequency> to coordinate and prioritize access to <digital network name> on <frequency> <mode>."
+    },
+    {
+      "code": "ARL SEVENTY TWO",
+      "category": "Emergency",
+      "description": "Establish communications with <name of EmComm group> on <frequency> <mode>."
+    },
+    {
+      "code": "ARL SEVENTY THREE",
+      "category": "Emergency",
+      "description": "Establish communications with <agency> on channel <spell channel number> <mode>."
+    },
+    {
+      "code": "ARL SEVENTY FOUR",
+      "category": "Emergency",
+      "description": "Establish communications with <agency> on <frequency> <mode>."
+    },
+    {
+      "code": "ARL SEVENTY FIVE",
+      "category": "Emergency",
+      "description": "Priority entry point frequencies established on <list frequencies and modes>."
+    },
+    {
+      "code": "ARL SEVENTY SIX",
+      "category": "Emergency",
+      "description": "Point to point circuit established on <frequency> <mode>. Please establish liaison."
+    },
+    {
+      "code": "ARL SEVENTY SEVEN",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL SEVENTY EIGHT",
+      "category": "Emergency",
+      "description": "SITREP messages requested every <spell number> hours your location. Transmit to station <call sign> in <state/section>."
+    },
+    {
+      "code": "ARL SEVENTY NINE",
+      "category": "Emergency",
+      "description": "WXOBS messages requested every <spell number> hours your location. Transmit to station (<all sign> in <state/section>."
+    },
+    {
+      "code": "ARL EIGHTY",
+      "category": "Emergency",
+      "description": "OPRED messasges requested your station. Update when changes occur. Transmit to station <call sign> in <state/section>."
+    },
+    {
+      "code": "ARL EIGHTY ONE",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL EIGHTY TWO",
+      "category": "Emergency",
+      "description": "Digital Traffic Station connect/download frequency at <spell number> minute intervals requested in support of disaster operations."
+    },
+    {
+      "code": "ARL EIGHTY THREE",
+      "category": "Emergency",
+      "description": "RRI Winlink gateway connect/download frequency at <spell number> minute intervals requested in support of disaster operations."
+    },
+    {
+      "code": "ARL EIGHTY FOUR",
+      "category": "Emergency",
+      "description": "Request activate <region name> Region Net until further notice."
+    },
+    {
+      "code": "ARL EIGHTY FIVE",
+      "category": "Emergency",
+      "description": "Request activate <Area Name> Area Net until further notice."
+    },
+    {
+      "code": "ARL EIGHTY SIX",
+      "category": "Emergency",
+      "description": "Advise frequency and mode of <State/Section> nets."
+    },
+    {
+      "code": "ARL EIGHTY SEVEN",
+      "category": "Emergency",
+      "description": "Request assistance with establishment of a temporary message center at <address and/or agency>."
+    },
+    {
+      "code": "ARL EIGHTY EIGHT",
+      "category": "Emergency",
+      "description": "Welfare traffic being originated on <frequency/mode>. Request assistance with NTS/RRI liaison."
+    },
+    {
+      "code": "ARL EIGHTY NINE",
+      "category": "Emergency",
+      "description": "Priority and/or emergency traffic being originated on <frequency/mode>. Request assistance with NTS/RRI liaison."
+    },
+    {
+      "code": "ARL NINETY",
+      "category": "Emergency",
+      "description": "Please provide a list of stations operational on National SOS Radio Network."
+    },
+    {
+      "code": "ARL NINETY ONE",
+      "category": "Emergency",
+      "description": "Widespread disruptions to cellular data and public switched telephone network this location."
+    },
+    {
+      "code": "ARL NINETY TWO",
+      "category": "Emergency",
+      "description": "Widespread disruptions to Internet service this location."
+    },
+    {
+      "code": "ARL NINETY THREE",
+      "category": "Emergency",
+      "description": "The following broadcast stations are off-air in this area <list call sign, frequency/channel>."
+    },
+    {
+      "code": "ARL NINETY FOUR",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL NINETY FIVE",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL NINETY SIX",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL NINETY SEVEN",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL NINETY EIGHT",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL NINETY NINE",
+      "category": "Emergency",
+      "description": "(Reserved for future use)"
+    },
+    {
+      "code": "ARL FORTY SIX",
+      "category": "Routine",
+      "description": "Greetings on your birthday and best wishes for many more to come."
+    },
+    {
+      "code": "ARL FORTY SEVEN",
+      "category": "Routine",
+      "description": "Reference your message number <message number> to <addressee> delivered on <date> at <time> UTC."
+    },
+    {
+      "code": "ARL FORTY EIGHT",
+      "category": "Routine",
+      "description": "Reference your message number <message number> to <addressee> not delivered.  Telephone <telephone number>inoperative. Please give better address."
+    },
+    {
+      "code": "ARL FORTY NINE",
+      "category": "Routine",
+      "description": "Reference your message number <message number> to <addressee>/  Unable to contact addressee or receive confirmation of delivery."
+    },
+    {
+      "code": "ARL FIFTY",
+      "category": "Routine",
+      "description": "Greetings by Amateur Radio."
+    },
+    {
+      "code": "ARL FIFTY ONE",
+      "category": "Routine",
+      "description": "Greetings by Amateur Radio. This message is sent as a free public service by ham radio operators at <Event Name>. Am having a wonderful time."
+    },
+    {
+      "code": "ARL FIFTY TWO",
+      "category": "Routine",
+      "description": "Really enjoyed being with you. Looking forward to getting together again."
+    },
+    {
+      "code": "ARL FIFTY THREE",
+      "category": "Routine",
+      "description": "Received your <message/gift/etc>. It’s appreciated; many thanks."
+    },
+    {
+      "code": "ARL FIFTY FOUR",
+      "category": "Routine",
+      "description": "Many thanks for your good wishes."
+    },
+    {
+      "code": "ARL FIFTY FIVE",
+      "category": "Routine",
+      "description": "Good news is always welcome. Very delighted to hear about yours."
+    },
+    {
+      "code": "ARL FIFTY SIX",
+      "category": "Routine",
+      "description": "Congratulations on your <accomplishment name>, a most worthy and deserved achievement."
+    },
+    {
+      "code": "ARL FIFTY SEVEN",
+      "category": "Routine",
+      "description": "Wish we could be together."
+    },
+    {
+      "code": "ARL FIFTY EIGHT",
+      "category": "Routine",
+      "description": "Have a wonderful time. Let us know when you return."
+    },
+    {
+      "code": "ARL FIFTY NINE",
+      "category": "Routine",
+      "description": "Congratulations on the new arrival. Hope mother and child are well."
+    },
+    {
+      "code": "ARL SIXTY",
+      "category": "Routine",
+      "description": "Wishing you the best of everything on <birthday/anniversary/etc>."
+    },
+    {
+      "code": "ARL SIXTY ONE",
+      "category": "Routine",
+      "description": "Wishing you a very Merry Christmas and a Happy New Year."
+    },
+    {
+      "code": "ARL SIXTY TWO",
+      "category": "Routine",
+      "description": "Greetings and best wishes to you for a pleasant <Holiday Name> holiday season."
+    },
+    {
+      "code": "ARL SIXTY THREE",
+      "category": "Routine",
+      "description": "Victory or defeat, our best wishes are with you. Hope you win."
+    },
+    {
+      "code": "ARL SIXTY FOUR",
+      "category": "Routine",
+      "description": "Arrived safely at <Location>."
+    },
+    {
+      "code": "ARL SIXTY FIVE",
+      "category": "Routine",
+      "description": "Arriving <Location> on <Flight No/Train No/etc>. Please arrange to meet me there."
+    },
+    {
+      "code": "ARL SIXTY SIX",
+      "category": "Routine",
+      "description": "DX QSLs are on hand for you at the <District> QSL Bureau. Send <number> self addressed envelopes."
+    },
+    {
+      "code": "ARL SIXTY SEVEN",
+      "category": "Routine",
+      "description": "Your message number <message number> undeliverable because of <type of difficulty>. Please advise."
+    },
+    {
+      "code": "ARL SIXTY EIGHT",
+      "category": "Routine",
+      "description": "Sorry to hear you are ill. Best wishes for a speedy recovery."
+    },
+    {
+      "code": "ARL SIXTY NINE",
+      "category": "Routine",
+      "description": "Welcome to the <Club/Organization/etc>. We are glad to have you with us and hope you will enjoy the fun and fellowship of the organization."
+    },
+    {
+      "code": "ARL SEVENTY",
+      "category": "Routine",
+      "description": "Thank you for the QSO on <frequency/band> <mode> at <time> <date>."
+    }
+  ]
+}

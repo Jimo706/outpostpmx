@@ -1,0 +1,54 @@
+{
+  "entries": [
+    {
+      "code": "HXA",
+      "category": "",
+      "description": "Delivery by email and/or text message preferred."
+    },
+    {
+      "code": "HXB",
+      "category": "",
+      "description": "Cancel message if not delivered within <hours> of filing time; service the originating station."
+    },
+    {
+      "code": "HXC",
+      "category": "",
+      "description": "Delivering Station, report date and time of delivery (TOD) to originating station.  If received directly on the air by the addressee, then the addressee is responsible for the reply."
+    },
+    {
+      "code": "HXD",
+      "category": "",
+      "description": "All stations handling this message report to originating station the identity of station from which received, plus date and time.  Or if delivered, then the time and method of delivery.  During disasters or periods of high demand on circuit capacity, avoid using this instruction."
+    },
+    {
+      "code": "HXE",
+      "category": "",
+      "description": "Delivering station get reply from addressees, originate a message back.  If received directly on the air by the addressee, then the addressee is respon-sible for the reply."
+    },
+    {
+      "code": "HXF",
+      "category": "",
+      "description": "Hold delivery until <date>."
+    },
+    {
+      "code": "HXG",
+      "category": "",
+      "description": "If postage or other expense is involved, then may cancel message and service originating station."
+    },
+    {
+      "code": "HXI",
+      "category": "",
+      "description": "Please deliver as a Radiogram-ICS-213 message."
+    },
+    {
+      "code": "HXR",
+      "category": "",
+      "description": "Please confirm that the addressee has read the message and then reply to originator.  Reserved for Emergency, Priority, and Certified precedence messages."
+    },
+    {
+      "code": "HXT",
+      "category": "",
+      "description": "Special Traffic Text Message, ID <string>"
+    }
+  ]
+}

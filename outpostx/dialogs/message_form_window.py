@@ -721,19 +721,26 @@ class MessageFormWindow(QtWidgets.QMainWindow):
         # #190, 260915
         subject_prefix = ""
 
-        if self._allocated_mid:
-            # Form explicitly requested $MSG_ID.
-            # Reuse the MID already allocated for the form.
-            subject_prefix = self._allocated_mid
+        # NTS messages carry their message number in the preamble.
+        # Do not add an Outpost MID prefix to the packet subject.
+        message_type = self.editor.cbType.currentText().strip().lower()
 
-        elif settings.add_mid_to_outbound:
-            # Normal message behavior.
-            prefix = self._active_msg_id_prefix()
-            if prefix:
-                subject_prefix = allocate_next_mid(
-                    self._config,
-                    prefix,
-                )
+        # Surpress adding a MID if this msg is sourced from NTS
+        if message_type != "nts":
+
+            if self._allocated_mid:
+                # Form explicitly requested $MSG_ID.
+                # Reuse the MID already allocated for the form.
+                subject_prefix = self._allocated_mid
+
+            elif settings.add_mid_to_outbound:
+                # Normal message behavior.
+                prefix = self._active_msg_id_prefix()
+                if prefix:
+                    subject_prefix = allocate_next_mid(
+                        self._config,
+                        prefix,
+                    )
 
 
         self.editor.apply_compose_defaults(

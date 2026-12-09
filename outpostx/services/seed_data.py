@@ -85,7 +85,7 @@ def seed_sounds(paths: AppPaths) -> None:
 def seed_forms(paths: AppPaths) -> None:
     """
     #164, 260825
-    Copy packaged OutpostX form definitions and PDF templates into
+    Copy packaged OutpostX form definitions, PDF templates, and NTS dat.json files into
     the writable runtime forms directory.
 
     Source:
@@ -104,7 +104,7 @@ def seed_forms(paths: AppPaths) -> None:
     copy_files(
         source_dir=Path(paths.resource_path("data/forms")),
         target_dir=paths.forms_dir,
-        patterns=("*.opxform", "*.pdf"),
+        patterns=("*.opxform", "*.pdf", "*.json"),
         overwrite=True,
     )
 

@@ -10,8 +10,8 @@ class AppInfo:
     APP_NAME = "Optermx"
     TITLE = "Optermx"
 
-    APP_VERSION = "26.11.1"         # CalVer + release-in-month
-    APP_MARKER = "261127.2202"      # optional: can be injected during packaging
+    APP_VERSION = "v26.12.0-beta1"  # CalVer + release-in-month
+    APP_MARKER = "261209.1152"      # optional: can be injected during packaging
 
     APP_WEBSITE = "https://outpostpm.org"
 

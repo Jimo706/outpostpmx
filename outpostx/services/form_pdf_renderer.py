@@ -6,27 +6,14 @@ import tempfile
 import pymupdf
 
 from services.form_definition_loader import FormDefinition
+from services.pdf_grid_service import create_coordinate_grid  # #191
 
 
 class FormPdfError(RuntimeError):
     """Raised when an OPXFORM PDF cannot be rendered."""
 
-
-def render_form_pdf(
-    form: FormDefinition,
-    values: dict[str, object],
-    *,
-    output_path: str | Path | None = None,
-) -> Path:
-    """
-    Overlay OPXFORM values onto the form's configured PDF template.
-
-    OPXFORM v1 coordinate convention:
-      - origin (0,0) is the upper-left corner
-      - x increases to the right
-      - y increases downward
-      - units are PDF points (72 points = 1 inch)
-    """
+# #191 - Resolve the PDF template associated with a form.
+def resolve_pdf_template(form: FormDefinition) -> Path:
     pdf_def = form.pdf
 
     if not pdf_def:
@@ -52,6 +39,66 @@ def render_form_pdf(
         raise FormPdfError(
             f"PDF template was not found:\n{template_path}"
         )
+
+    return template_path
+
+# #191 - Generate a coordinate-grid PDF for the current form.
+def render_form_grid(form: FormDefinition) -> Path:
+    """
+    Create a coordinate-grid copy of the form's PDF template.
+
+    No form field values are required.
+    """
+    template_path = resolve_pdf_template(form)
+
+    safe_name = _safe_filename(form.form_id)
+
+    temp_dir = Path(tempfile.gettempdir()) / "OutpostX"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+
+    output_path = temp_dir / f"{safe_name}-grid.pdf"
+
+    try:
+        if output_path.resolve() == template_path:
+            raise FormPdfError(
+                "Grid output cannot overwrite the PDF template."
+            )
+
+        create_coordinate_grid(
+            template_path,
+            output_path,
+        )
+
+    except FormPdfError:
+        raise
+
+    except Exception as exc:
+        raise FormPdfError(
+            f"Unable to create coordinate-grid PDF:\n{exc}"
+        ) from exc
+
+    return output_path
+
+
+def render_form_pdf(
+    form: FormDefinition,
+    values: dict[str, object],
+    *,
+    output_path: str | Path | None = None,
+) -> Path:
+    """
+    Overlay OPXFORM values onto the form's configured PDF template.
+
+    OPXFORM v1 coordinate convention:
+      - origin (0,0) is the upper-left corner
+      - x increases to the right
+      - y increases downward
+      - units are PDF points (72 points = 1 inch)
+    """
+    # #191 - Resolve the PDF template.
+    template_path = resolve_pdf_template(form)
+    pdf_def = form.pdf
+
 
     fields = pdf_def.get("fields", [])
 
@@ -316,98 +363,3 @@ def _safe_filename(text: str) -> str:
         for ch in text
     )
 
-"""
-def render_coordinate_grid(
-    template_path: str | Path,
-    output_path: str | Path,
-    *,
-    # spacing: int = 36,
-    spacing: int = 18,
-) -> Path:
-    ""
-    Create a temporary copy of a PDF with an upper-left coordinate grid.
-
-    OPXFORM coordinate convention:
-      - origin (0,0) is upper-left
-      - x increases to the right
-      - y increases downward
-      - units are PDF points
-
-    Default spacing:
-      36 points = 0.5 inch
-    ""
-    template_path = Path(template_path).expanduser().resolve()
-    output_path = Path(output_path).expanduser().resolve()
-
-    if not template_path.exists():
-        raise FormPdfError(
-            f"PDF template was not found:\n{template_path}"
-        )
-
-    try:
-        doc = pymupdf.open(template_path)
-    except Exception as exc:
-        raise FormPdfError(
-            f"Unable to open PDF template:\n{template_path}\n\n{exc}"
-        ) from exc
-
-    try:
-        for page in doc:
-            width = page.rect.width
-            height = page.rect.height
-
-            # Vertical grid lines
-            x = 0
-            while x <= width:
-                page.draw_line(
-                    pymupdf.Point(x, 0),
-                    pymupdf.Point(x, height),
-                    width=0.25,
-                )
-
-                if x > 0:
-                    page.insert_text(
-                        pymupdf.Point(x + 2, 10),
-                        str(int(x)),
-                        fontsize=6,
-                    )
-
-                x += spacing
-
-            # Horizontal grid lines
-            y = 0
-            while y <= height:
-                page.draw_line(
-                    pymupdf.Point(0, y),
-                    pymupdf.Point(width, y),
-                    width=0.25,
-                )
-
-                if y > 0:
-                    page.insert_text(
-                        pymupdf.Point(2, y - 2),
-                        str(int(y)),
-                        fontsize=6,
-                    )
-
-                y += spacing
-
-        if output_path.exists():
-            output_path.unlink()
-
-        doc.save(
-            output_path,
-            garbage=4,
-            deflate=True,
-        )
-
-    except Exception as exc:
-        raise FormPdfError(
-            f"Unable to create coordinate-grid PDF:\n{exc}"
-        ) from exc
-
-    finally:
-        doc.close()
-
-    return output_path
-"""

@@ -2,8 +2,8 @@
 
 
 a = Analysis(
-    ['tools\\pdf_coordinate_grid.py'],
-    pathex=[],
+    ['tools/pdf_coordinate_grid.py'],
+    pathex=['.'],
     binaries=[],
     datas=[],
     hiddenimports=[],

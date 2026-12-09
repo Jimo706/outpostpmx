@@ -14,7 +14,9 @@ from services.form_definition_loader import FormRegistry
 from services.form_pdf_renderer import (            # #164
     FormPdfError,
     render_form_pdf,
+    render_form_grid,                              # #191
 )
+
 from services.desktop_services import open_file, DesktopOpenError  # #196
 
 
@@ -196,15 +198,18 @@ class FormEntryWindow(QtWidgets.QDialog):
 
         self.btnReload = QtWidgets.QPushButton("Reload Definition")
         self.btnPdf = QtWidgets.QPushButton("Show in PDF")  # #164
+        self.btnPdfGrid = QtWidgets.QPushButton("Show PDF Grid")  # #191
         self.btnCreate = QtWidgets.QPushButton(self._submit_label)
         self.btnClose = QtWidgets.QPushButton("Close")
 
         # PDF rendering is optional. Forms such as NTS may have no
         # PDF representation at all.
         self.btnPdf.setVisible(self.form.supports_pdf)
+        self.btnPdfGrid.setVisible(self.form.supports_pdf)  # #191        
 
         buttons.addWidget(self.btnReload)                   # #164
         buttons.addWidget(self.btnPdf)                      # #164
+        buttons.addWidget(self.btnPdfGrid)                  # #191
         buttons.addWidget(self.btnCreate)
         buttons.addWidget(self.btnClose)
 
@@ -212,6 +217,7 @@ class FormEntryWindow(QtWidgets.QDialog):
 
         self.btnReload.clicked.connect(self._on_reload_definition)
         self.btnPdf.clicked.connect(self._on_show_pdf)      # #164
+        self.btnPdfGrid.clicked.connect(self._on_show_pdf_grid)  # #191        
         self.btnCreate.clicked.connect(self._on_create)     # #194, 260919
         self.btnClose.clicked.connect(self.reject)
 
@@ -1046,6 +1052,48 @@ class FormEntryWindow(QtWidgets.QDialog):
                 "The PDF preview was created successfully, "
                 "but OutpostX could not open it.\n\n"
                 f"{exc}",
+            )
+
+
+    # #191 - Display the PDF template with a coordinate grid.
+    def _on_show_pdf_grid(self) -> None:
+        """
+        Generate and display a coordinate-grid copy of the
+        current form's PDF template.
+        """
+
+        try:
+            pdf_path = render_form_grid(self.form)
+
+        except FormPdfError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Show PDF Grid",
+                str(exc),
+            )
+            return
+
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Show PDF Grid",
+                f"Unexpected error creating PDF grid:\n\n{exc}",
+            )
+            return
+
+        opened = QtGui.QDesktopServices.openUrl(
+            QtCore.QUrl.fromLocalFile(
+                str(pdf_path)
+            )
+        )
+
+        if not opened:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Show PDF Grid",
+                "The PDF grid was created successfully, "
+                "but OutpostX could not open it.\n\n"
+                f"{pdf_path}",
             )
 
 

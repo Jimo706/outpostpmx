@@ -1,0 +1,205 @@
+{
+  "opxform_version": 1,
+  "form_id": "ARRL.RADIOGRAM",
+  "form_version": 1,
+  "name": "NTS RADIOGRAM Message",
+  "input": {
+    "title": "NTS RADIOGRAM Message",
+    "subject": {
+      "source": "field",
+      "value": "to_name"
+    },	
+    "fields": [
+      {
+        "type": "section",
+        "label": "NTS PREAMBLE"
+      },
+      {
+        "id": "msg_num",
+        "wire_id": "1",
+        "wire_label": "Origin Msg #",
+        "type": "text",
+        "default": "$MSG_ID",
+        "required": true
+      },
+      {
+        "id": "precedence",
+        "wire_id": "2",
+        "wire_label": "Precedence",
+        "type": "radio",
+        "required": true,
+        "options": [
+          {
+            "value": "EMERGENCY",
+            "label": "E-EMERGENCY"
+          },
+          {
+            "value": "PRIORITY",
+            "label": "P-PRIORITY"
+          },
+          {
+            "value": "WELFARE",
+            "label": "W-WELFARE"
+          },
+          {
+            "value": "ROUTINE",
+            "label": "R-ROUTINE"
+          }
+        ]
+      },
+      {
+        "id": "handling_instr",
+        "wire_id": "3",
+        "wire_label": "Handling Instr",
+        "type": "lookup",
+        "source": "Hxdata.json",
+        "required": false,
+        "clearable": true
+      },
+      {
+        "id": "arl_message",
+        "wire_id": "4",
+        "wire_label": "ARL Msg",
+        "type": "lookup",
+        "source": "Arldata.json",
+        "required": false,
+        "insert_into": "message",
+        "insert_suffix": ".",
+        "clearable": true
+      },
+      {
+        "id": "sending_station",
+        "wire_id": "5",
+        "wire_label": "Originating Station",
+        "type": "text",
+        "default": "$CALL_SIGN",
+        "required": true
+      },
+      {
+        "id": "sending_location",
+        "wire_id": "6",
+        "wire_label": "Originating location",
+        "type": "text",
+        "required": true
+      },
+      {
+        "id": "sending_date",
+        "wire_id": "7",
+        "wire_label": "Date",
+        "type": "date",
+        "default": "$CURRENT_DATE",
+        "required": true
+      },
+      {
+        "id": "sending_time",
+        "wire_id": "8",
+        "wire_label": "Time",
+        "type": "time",
+        "default": "$CURRENT_TIME",
+        "required": true
+      },
+      {
+        "type": "section",
+        "label": "DESTINATION ADDRESS"
+      },
+      {
+        "id": "to_name",
+        "wire_id": "9",
+        "wire_label": "TO Name",
+        "type": "text",
+        "required": true
+      },
+      {
+        "id": "to_callsign",
+        "wire_id": "10",
+        "wire_label": "TO: Call Sign",
+        "type": "text",
+        "required": false
+      },
+      {
+        "id": "to_address",
+        "wire_id": "11",
+        "wire_label": "TO: Address",
+        "type": "text",
+        "required": false
+      },
+      {
+        "id": "to_city",
+        "wire_id": "12",
+        "wire_label": "TO: City",
+        "type": "text",
+        "required": true
+      },
+      {
+        "id": "to_state",
+        "wire_id": "13",
+        "wire_label": "TO: State/Province",
+        "type": "text",
+        "required": true
+      },
+      {
+        "id": "to_postal_code",
+        "wire_id": "14",
+        "wire_label": "TO: ZIP/Postal Code",
+        "type": "text",
+        "required": true
+      },
+      {
+        "id": "to_phone_no",
+        "wire_id": "15",
+        "wire_label": "TO: Phone No",
+        "type": "text",
+        "hint": "(area)-Exchange-Num",
+        "required": false
+      },
+      {
+        "id": "to_email",
+        "wire_id": "16",
+        "wire_label": "TO: Email",
+        "type": "text",
+        "required": false
+      },
+      {
+        "type": "section",
+        "label": "MESSAGE, SIGNATURE"
+      },
+      {
+        "id": "message",
+        "wire_id": "17",
+        "wire_label": "Message",
+        "type": "multiline",
+        "rows": 4,
+        "hint": "5 to 10 words per line, 25 words max",
+        "required": true
+      },
+      {
+        "id": "check",
+        "wire_id": "20",
+        "wire_label": "Check",
+        "type": "text",
+        "read_only": true,
+        "required": false
+      },
+      {
+        "type": "button",
+        "label": "Check",
+        "action": "nts_check"
+      },
+      {
+        "id": "signature",
+        "wire_id": "18",
+        "wire_label": "Signature",
+        "type": "text",
+        "required": true
+      }
+    ]
+  },
+  "transport": {
+    "show_labels": false,
+    "omit_empty": true
+  },
+  "output": {
+    "type": "text",
+    "formatter": "nts_radiogram"
+  }
+}

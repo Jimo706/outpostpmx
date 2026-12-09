@@ -28,6 +28,7 @@ from __future__ import annotations
 import sys
 import platform
 from pathlib import Path
+from datetime import datetime
 
 from PySide6 import QtWidgets, QtCore
 from PySide6.QtGui import QIcon
@@ -254,7 +255,42 @@ def main() -> None:
     config = AppConfig(AppInfo.ORG_NAME, AppInfo.APP_NAME)
     app_paths = AppPaths(app_name=AppInfo.APP_NAME)
     recent_config_service = RecentConfigService(app_paths.data_dir)
-    seed_runtime_data(app_paths)
+
+    # #211: Handle runtime file access errors during startup.
+    try:
+        seed_runtime_data(app_paths)
+
+    except PermissionError as exc:
+        failed_file = Path(exc.filename).name if exc.filename else "(unknown file)"
+
+        # Record the startup error.
+        try:
+            app_paths.logs_dir.mkdir(parents=True, exist_ok=True)
+            log_file = app_paths.logs_dir / "startup_errors.log"
+
+            with log_file.open("a", encoding="utf-8") as log:
+                log.write(
+                    f"{datetime.now():%Y-%m-%d %H:%M:%S} "
+                    f"Runtime data seeding failed: {exc}\n"
+                )
+
+        except OSError:
+            # A logging failure must not prevent the error dialog.
+            pass
+
+        QtWidgets.QMessageBox.critical(
+            None,
+            "OutpostX Startup Error",
+            f"OutpostX was unable to access the following file:\n\n"
+            f"{failed_file}\n\n"
+            "The file may be open in another application.\n\n"
+            "Please close the file and restart OutpostX.\n"
+            "If the problem persists, check the file access permissions.\n\n"
+            "OutpostX will now exit."
+        )
+
+        sys.exit(1)
+
 
     # Core DB path
     db_path = app_db_path(app_paths)

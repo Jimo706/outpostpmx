@@ -28,6 +28,11 @@ from services.message_service import MessageService
 from services.notification_service import NotificationService
 from services.system_config_service import SystemConfigService, ActiveSelection
 from services.recent_config_service import RecentConfigService
+from services.backup_service import (                  # #212
+    BackupError,
+    default_backup_filename,
+    backup_database,
+)
 from services.message_print_service import MessagePrintService, PrintableMessage
 from services.desktop_services import (
     open_directory,
@@ -403,6 +408,24 @@ class MainWindow(QtWidgets.QMainWindow):
         self.action_export_folder = QtGui.QAction("Export &This folder…", self)
         self.action_import = QtGui.QAction("&Import…", self)
 
+        # #212: Database Backup and Restore
+        self.action_backup_database = QtGui.QAction(
+            "&Backup Database…", self
+        )
+        self.action_restore_database = QtGui.QAction(
+            "&Restore Database…", self
+        )
+
+        self.action_backup_database.setToolTip(         # was .setStatusTip(... ) puts the text in the status bar
+            "Create a verified backup of the entire OutpostX database"
+        )
+        self.action_restore_database.setToolTip(
+            "Restore the OutpostX database from a backup"
+        )
+
+        # Restore implementation pending.
+        self.action_restore_database.setEnabled(False)
+
         self.action_print_setup = QtGui.QAction("Print Set&up…", self)
         self.action_print_preview = QtGui.QAction("Print Pre&view…", self)
         self.action_print = QtGui.QAction("&Print…", self)
@@ -442,6 +465,11 @@ class MainWindow(QtWidgets.QMainWindow):
         self.action_export_all.triggered.connect(self.on_export_all)
         self.action_export_folder.triggered.connect(self.on_export_folder)
 
+        # #212
+        self.action_backup_database.triggered.connect(
+            self.on_backup_database
+        )
+
         self.action_print_setup.triggered.connect(self.on_print_setup)
         self.action_print_preview.triggered.connect(self.on_print_preview)
         self.action_print.triggered.connect(self.on_print)
@@ -470,6 +498,7 @@ class MainWindow(QtWidgets.QMainWindow):
         mb.setStyleSheet(MENU_BAR_STYLE)    # 260327, ui.theme.py
 
         m_file = mb.addMenu("&File")
+        m_file.setToolTipsVisible(True)
         m_file.addAction(self.action_new)
         m_file.addSeparator()
 
@@ -477,6 +506,11 @@ class MainWindow(QtWidgets.QMainWindow):
         export_menu.addAction(self.action_export_all)
         export_menu.addAction(self.action_export_folder)
         m_file.addAction(self.action_import)
+        m_file.addSeparator()
+
+        # #212: Database Backup and Restore
+        m_file.addAction(self.action_backup_database)
+        m_file.addAction(self.action_restore_database)
         m_file.addSeparator()
 
         self.mru_menu = m_file.addMenu("Most &Recently Used")
@@ -1422,6 +1456,104 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def on_export_folder(self) -> None:
         QtWidgets.QMessageBox.information(self, "Export", "Export folder… (stub)")
+
+    def on_backup_database(self) -> None:
+        """ #212
+        Create and verify a complete OutpostX database backup.
+
+        The operational database may remain open.
+        Remember the last successful backup directory.
+        """
+
+        # Retrieve the last successful backup directory.
+        last_dir = self.config.get(
+            "Backup/last_directory", ""
+        )
+
+        backup_dir = (
+            Path(str(last_dir)).expanduser()
+            if last_dir else None
+        )
+
+        # Fall back to the user's Documents directory.
+        if backup_dir is None or not backup_dir.is_dir():
+            documents_dir = QtCore.QStandardPaths.writableLocation(
+                QtCore.QStandardPaths.StandardLocation.DocumentsLocation
+            )
+
+            backup_dir = (
+                Path(documents_dir)
+                if documents_dir else Path.home()
+            )
+
+        if not backup_dir.is_dir():
+            backup_dir = Path.home()
+
+        # Generate the proposed backup filename.
+        proposed_path = backup_dir / default_backup_filename()
+
+        # Allow the operator to select the destination.
+        filename, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self,
+            "Backup OutpostX Database",
+            str(proposed_path),
+            "SQLite Database (*.db)",
+            options=QtWidgets.QFileDialog.Option.DontConfirmOverwrite,
+        )
+
+        # Operator cancelled.
+        if not filename:
+            return
+
+        backup_path = Path(filename)
+
+        # Ensure the filename has a .db extension.
+        if backup_path.suffix.lower() != ".db":
+            backup_path = backup_path.with_name(
+                backup_path.name + ".db"
+            )
+
+        # Create and validate the database backup.
+        try:
+            QtWidgets.QApplication.setOverrideCursor(
+                QtCore.Qt.CursorShape.WaitCursor
+            )
+
+            completed_path = backup_database(
+                source_path=self.db_path,
+                backup_path=backup_path,
+            )
+
+        except BackupError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Database Backup Failed",
+                str(exc),
+            )
+            return
+
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+
+        # Remember the directory only after a successful backup.
+        self.config.set(
+            "Backup/last_directory",
+            str(completed_path.parent),
+        )
+
+        # Display the backup results.
+        QtWidgets.QMessageBox.information(
+            self,
+            "Database Backup Complete",
+            "The OutpostX database was successfully "
+            "backed up and verified.\n\n"
+            f"Backup file:\n{completed_path}\n\n"
+            "Database integrity: Verified\n\n"
+            "This backup contains messages, configuration "
+            "profiles, and BBS login information.\n"
+            "Please store it in a secure location.",
+        )
+
 
     def on_delete_all(self) -> None:
         QtWidgets.QMessageBox.information(self, "Delete", "Delete all… (stub)")

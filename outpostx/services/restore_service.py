@@ -15,12 +15,19 @@ This module is independent of Qt and the user interface.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
 import sqlite3
+import tempfile
+
 from contextlib import closing
+from datetime import datetime, timezone
 from pathlib import Path
 
 from services.backup_service import (
     BackupError,
+    backup_database,
     validate_database,
 )
 
@@ -29,6 +36,14 @@ class RestoreError(RuntimeError):
     """Raised when a database restore or compatibility check fails."""
     pass
 
+# ----------------------------------------------------------------------
+# Restore staging configuration
+# ----------------------------------------------------------------------
+
+_PENDING_DATABASE_FILENAME = "pending_restore.db"
+_PENDING_MANIFEST_FILENAME = "pending_restore.json"
+
+_RESTORE_FORMAT_VERSION = 1
 
 # ----------------------------------------------------------------------
 # Required database schema
@@ -411,3 +426,681 @@ def _validate_message_relationships(
         raise RestoreError(
             f"Message body {row[0]} has no corresponding message."
         )
+
+# ----------------------------------------------------------------------
+# Restore staging helpers
+# ----------------------------------------------------------------------
+
+def _calculate_sha256(file_path: Path) -> str:
+    """
+    Calculate the SHA-256 checksum (a fingerprint) of a file (staged database).
+    """
+
+    digest = hashlib.sha256()
+
+    with file_path.open("rb") as source:
+
+        while True:
+            block = source.read(65536)
+
+            if not block:
+                break
+
+            digest.update(block)
+
+    return digest.hexdigest()
+
+
+def _path_exists(path: Path) -> bool:
+    """
+    Detect an existing path, including a dangling symbolic link.
+    
+    """
+
+    return path.exists() or path.is_symlink()
+
+
+def _same_file(first: Path, second: Path) -> bool:
+    """
+    Determine whether two paths refer to the same file.
+    """
+
+    if first == second:
+        return True
+
+    if first.exists() and second.exists():
+        return first.samefile(second)
+
+    return False
+
+
+def _write_pending_manifest(
+    manifest_path: Path,
+    manifest: dict,
+) -> None:
+    """
+    Publish the pending restore control record.
+
+    Write and flush a temporary file before publishing the
+    completed control record.
+
+    The control record is the final staging completion marker.
+    """
+
+    temp_path = None
+
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            prefix=".outpostx-restore-",
+            suffix=".tmp",
+            dir=manifest_path.parent,
+            delete=False,
+        ) as temp_file:
+
+            temp_path = Path(temp_file.name)
+
+            json.dump(
+                manifest,
+                temp_file,
+                indent=4,
+            )
+
+            temp_file.write("\n")
+            temp_file.flush()
+
+            os.fsync(temp_file.fileno())
+
+        if _path_exists(manifest_path):
+            raise RestoreError(
+                "A pending restore control record already exists."
+            )
+
+        os.replace(temp_path, manifest_path)
+
+    finally:
+
+        if temp_path is not None:
+            temp_path.unlink(missing_ok=True)  
+
+# ----------------------------------------------------------------------
+# Restore staging
+# ----------------------------------------------------------------------
+
+def stage_restore(
+    source_path: Path | str,
+    operational_db_path: Path | str,
+    restore_dir: Path | str,
+) -> Path:
+    """
+    Stage an OutpostX database restore for the next startup.
+
+    The selected backup is validated and copied into the
+    local restore directory.
+
+    The staged database is validated again before the
+    pending restore control record is published.
+
+    Neither the selected backup nor the operational database
+    is intentionally modified.
+
+    Returns:
+        Path to the staged database.
+
+    Raises:
+        RestoreError: If staging cannot be completed.
+    """
+
+    staged_created = False
+    staged_database = None
+
+    try:
+        source = Path(source_path).expanduser().resolve()
+
+        operational = (
+            Path(operational_db_path).expanduser().resolve()
+        )
+
+        directory = Path(restore_dir).expanduser().resolve()
+
+        staged_database = (
+            directory / _PENDING_DATABASE_FILENAME
+        )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        # --------------------------------------------------------------
+        # Validate staging prerequisites.
+        # --------------------------------------------------------------
+
+        if not directory.is_dir():
+            raise RestoreError(
+                "Restore directory does not exist:\n"
+                f"{directory}"
+            )
+
+        if not source.is_file():
+            raise RestoreError(
+                "Selected backup database does not exist:\n"
+                f"{source}"
+            )
+
+        if _same_file(source, operational):
+            raise RestoreError(
+                "The selected backup is the operational "
+                "OutpostX database.\n\n"
+                "Select a separate database backup file."
+            )
+
+        if (
+            _same_file(staged_database, operational)
+            or _same_file(manifest_path, operational)
+        ):
+            raise RestoreError(
+                "A restore staging path refers to the "
+                "operational database."
+            )
+
+        if _path_exists(manifest_path):
+            raise RestoreError(
+                "A pending database restore already exists.\n\n"
+                "Complete or cancel the pending restore "
+                "before staging another one."
+            )
+
+        if _path_exists(staged_database):
+            raise RestoreError(
+                "An incomplete database restore staging "
+                "operation was detected.\n\n"
+                f"Staged database:\n{staged_database}"
+            )
+
+        # Reject unexpected SQLite sidecar files rather
+        # than deleting them or reusing the staging path.
+
+        for suffix in ("-journal", "-wal", "-shm"):
+
+            sidecar = staged_database.with_name(
+                staged_database.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                raise RestoreError(
+                    "An unexpected SQLite staging file exists:\n"
+                    f"{sidecar}"
+                )
+
+        # --------------------------------------------------------------
+        # Validate the selected backup.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(source)
+
+        # --------------------------------------------------------------
+        # Create a verified local database copy.
+        # --------------------------------------------------------------
+
+        backup_database(
+            source_path=source,
+            backup_path=staged_database,
+        )
+
+        staged_created = True
+
+        # --------------------------------------------------------------
+        # Validate the staged database.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(staged_database)
+
+        # --------------------------------------------------------------
+        # Construct the pending restore control record.
+        # --------------------------------------------------------------
+
+        manifest = {
+            "format_version": _RESTORE_FORMAT_VERSION,
+
+            "staged_at": datetime.now(
+                timezone.utc
+            ).isoformat(
+                timespec="seconds"
+            ).replace("+00:00", "Z"),
+
+            "source_file": str(source),
+
+            "database_file": _PENDING_DATABASE_FILENAME,
+
+            "database_size": staged_database.stat().st_size,
+
+            "sha256": _calculate_sha256(staged_database),
+        }
+
+        # --------------------------------------------------------------
+        # Publish the control record LAST.
+        # --------------------------------------------------------------
+
+        _write_pending_manifest(
+            manifest_path,
+            manifest,
+        )
+
+        return staged_database
+
+    except (RestoreError, BackupError, OSError, RuntimeError) as exc:
+
+        # Remove only the staged database created by
+        # this staging operation.
+
+        if staged_created and staged_database is not None:
+
+            try:
+                staged_database.unlink(missing_ok=True)
+
+            except OSError as cleanup_error:
+                raise RestoreError(
+                    f"Database restore staging failed:\n{exc}\n\n"
+                    "The incomplete staged database could "
+                    "not be removed:\n"
+                    f"{staged_database}\n\n"
+                    f"{cleanup_error}"
+                ) from exc
+
+        if isinstance(exc, RestoreError):
+            raise
+
+        raise RestoreError(
+            f"Database restore staging failed:\n{exc}"
+        ) from exc  
+
+# ----------------------------------------------------------------------
+# Pending restore detection
+# ----------------------------------------------------------------------
+
+def has_pending_restore(
+    restore_dir: Path | str,
+) -> bool:
+    """
+    Determine whether a pending restore control record exists.
+
+    This function detects the control record only.
+    It does not establish that the staged restore is valid.
+
+    Call validate_pending_restore() before performing
+    a database restore.
+    """
+
+    directory = Path(restore_dir).expanduser().resolve()
+
+    manifest_path = (
+        directory / _PENDING_MANIFEST_FILENAME
+    )
+
+    return _path_exists(manifest_path)
+
+# ----------------------------------------------------------------------
+# Pending restore validation
+# ----------------------------------------------------------------------
+
+def validate_pending_restore(
+    restore_dir: Path | str,
+) -> Path:
+    """
+    Validate a staged database restore.
+
+    Validation includes:
+        - Presence of both staging files.
+        - Valid JSON control record.
+        - Supported control record format.
+        - Required control record fields.
+        - Expected staged database filename.
+        - Expected database file size.
+        - SHA-256 checksum.
+        - Database restore compatibility.
+
+    Returns:
+        Path to the verified staged database.
+
+    Raises:
+        RestoreError: If the pending restore is invalid.
+    """
+
+    try:
+        directory = (
+            Path(restore_dir).expanduser().resolve()
+        )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        staged_database = (
+            directory / _PENDING_DATABASE_FILENAME
+        )
+
+        # --------------------------------------------------------------
+        # Verify the staging files.
+        # --------------------------------------------------------------
+
+        if not directory.is_dir():
+            raise RestoreError(
+                "Restore directory does not exist:\n"
+                f"{directory}"
+            )
+
+        if not _path_exists(manifest_path):
+
+            if _path_exists(staged_database):
+                raise RestoreError(
+                    "An incomplete database restore staging "
+                    "operation was detected.\n\n"
+                    "The pending restore control record is missing."
+                )
+
+            raise RestoreError(
+                "No pending database restore was found."
+            )
+
+        if (
+            manifest_path.is_symlink()
+            or not manifest_path.is_file()
+        ):
+            raise RestoreError(
+                "The pending restore control record "
+                "is not a regular file."
+            )
+
+        if (
+            staged_database.is_symlink()
+            or not staged_database.is_file()
+        ):
+            raise RestoreError(
+                "The pending restore database is missing "
+                "or is not a regular file:\n"
+                f"{staged_database}"
+            )
+
+        if _same_file(manifest_path, staged_database):
+            raise RestoreError(
+                "The pending restore files refer "
+                "to the same physical file."
+            )
+
+        # Reject unexpected SQLite sidecar files.
+
+        for suffix in ("-journal", "-wal", "-shm"):
+
+            sidecar = staged_database.with_name(
+                staged_database.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                raise RestoreError(
+                    "An unexpected SQLite staging file exists:\n"
+                    f"{sidecar}"
+                )
+
+        # --------------------------------------------------------------
+        # Read the pending restore control record.
+        # --------------------------------------------------------------
+
+        with manifest_path.open(
+            "r",
+            encoding="utf-8",
+        ) as manifest_file:
+
+            manifest = json.load(manifest_file)
+
+        if not isinstance(manifest, dict):
+            raise RestoreError(
+                "Invalid pending restore control record."
+            )
+
+        # --------------------------------------------------------------
+        # Verify required control record fields.
+        # --------------------------------------------------------------
+
+        required_fields = {
+            "format_version",
+            "staged_at",
+            "source_file",
+            "database_file",
+            "database_size",
+            "sha256",
+        }
+
+        missing_fields = (
+            required_fields - set(manifest)
+        )
+
+        if missing_fields:
+            names = ", ".join(sorted(missing_fields))
+
+            raise RestoreError(
+                "Pending restore control record is incomplete.\n"
+                f"Missing fields: {names}"
+            )
+
+        # --------------------------------------------------------------
+        # Verify the control record format version.
+        # --------------------------------------------------------------
+
+        if (
+            type(manifest["format_version"]) is not int
+            or manifest["format_version"]
+                != _RESTORE_FORMAT_VERSION
+        ):
+            raise RestoreError(
+                "Unsupported pending restore control "
+                "record format."
+            )
+
+        # --------------------------------------------------------------
+        # Verify informational fields.
+        # --------------------------------------------------------------
+
+        staged_at = manifest["staged_at"]
+
+        if (
+            not isinstance(staged_at, str)
+            or not staged_at.endswith("Z")
+        ):
+            raise RestoreError(
+                "Invalid pending restore timestamp."
+            )
+
+        try:
+            datetime.fromisoformat(
+                staged_at[:-1] + "+00:00"
+            )
+
+        except ValueError as exc:
+            raise RestoreError(
+                "Invalid pending restore timestamp."
+            ) from exc
+
+        source_file = manifest["source_file"]
+
+        if (
+            not isinstance(source_file, str)
+            or not source_file.strip()
+        ):
+            raise RestoreError(
+                "Invalid pending restore source filename."
+            )
+
+        # --------------------------------------------------------------
+        # Verify the staged database filename.
+        # --------------------------------------------------------------
+
+        if (
+            manifest["database_file"]
+            != _PENDING_DATABASE_FILENAME
+        ):
+            raise RestoreError(
+                "Invalid pending restore database filename."
+            )
+
+        # --------------------------------------------------------------
+        # Verify the staged database size.
+        # --------------------------------------------------------------
+
+        expected_size = manifest["database_size"]
+
+        if (
+            type(expected_size) is not int
+            or expected_size <= 0
+        ):
+            raise RestoreError(
+                "Invalid pending restore database size."
+            )
+
+        actual_size = staged_database.stat().st_size
+
+        if actual_size != expected_size:
+            raise RestoreError(
+                "Pending restore database size mismatch.\n\n"
+                f"Expected: {expected_size:,} bytes\n"
+                f"Actual: {actual_size:,} bytes"
+            )
+
+        # --------------------------------------------------------------
+        # Verify the staged database checksum.
+        # --------------------------------------------------------------
+
+        expected_checksum = manifest["sha256"]
+
+        if (
+            not isinstance(expected_checksum, str)
+            or len(expected_checksum) != 64
+            or any(
+                character not in "0123456789abcdefABCDEF"
+                for character in expected_checksum
+            )
+        ):
+            raise RestoreError(
+                "Invalid pending restore database checksum."
+            )
+
+        actual_checksum = _calculate_sha256(
+            staged_database
+        )
+
+        if actual_checksum != expected_checksum.lower():
+            raise RestoreError(
+                "Pending restore database checksum mismatch.\n\n"
+                "The staged database may have been modified "
+                "or damaged."
+            )
+
+        # --------------------------------------------------------------
+        # Verify database compatibility.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(staged_database)
+
+        return staged_database
+
+    except RestoreError:
+        raise
+
+    except (OSError, ValueError, RuntimeError) as exc:
+        raise RestoreError(
+            f"Pending restore validation failed:\n{exc}"
+        ) from exc
+
+
+# ----------------------------------------------------------------------
+# Pending restore cancellation
+# ----------------------------------------------------------------------
+
+def cancel_pending_restore(
+    restore_dir: Path | str,
+) -> None:
+    """
+    Cancel a pending or incomplete database restore.
+
+    Remove the pending restore control record first,
+    followed by the staged database.
+
+    No operational database, original backup, or
+    pre-restore safety backup is intentionally modified.
+
+    Cancellation is permitted even when the pending
+    restore is incomplete or invalid.
+
+    Raises:
+        RestoreError: If cancellation cannot be completed.
+    """
+
+    try:
+        directory = (
+            Path(restore_dir).expanduser().resolve()
+        )
+
+        if not directory.is_dir():
+            raise RestoreError(
+                "Restore directory does not exist:\n"
+                f"{directory}"
+            )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        staged_database = (
+            directory / _PENDING_DATABASE_FILENAME
+        )
+
+        # --------------------------------------------------------------
+        # Reject unexpected directory entries.
+        # --------------------------------------------------------------
+
+        for path in (manifest_path, staged_database):
+
+            if (
+                _path_exists(path)
+                and not path.is_symlink()
+                and not path.is_file()
+            ):
+                raise RestoreError(
+                    "Unexpected restore staging entry:\n"
+                    f"{path}"
+                )
+
+        # Do not remove SQLite sidecar files.
+
+        for suffix in ("-journal", "-wal", "-shm"):
+
+            sidecar = staged_database.with_name(
+                staged_database.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                raise RestoreError(
+                    "Cannot cancel the pending restore while "
+                    "an unexpected SQLite staging file exists:\n"
+                    f"{sidecar}"
+                )
+
+        # --------------------------------------------------------------
+        # Remove the completion marker FIRST.
+        # --------------------------------------------------------------
+
+        manifest_path.unlink(missing_ok=True)
+
+        # --------------------------------------------------------------
+        # Remove the staged database.
+        # --------------------------------------------------------------
+
+        staged_database.unlink(missing_ok=True)
+
+    except RestoreError:
+        raise
+
+    except (OSError, RuntimeError) as exc:
+        raise RestoreError(
+            f"Pending restore cancellation failed:\n{exc}"
+        ) from exc

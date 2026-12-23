@@ -47,6 +47,7 @@ class AppPaths:
         self.bspecs_dir = self.data_dir / "bbs_specs"
         self.sounds_dir = self.data_dir / "sounds"
         self.forms_dir = self.data_dir / "forms"        #  #164
+        self.backup_dir = self.data_dir / "backup"      #  #212
         self.restore_dir = self.data_dir / "restore"    #  #212
 
         # Create the writable directory tree if needed.
@@ -240,8 +241,9 @@ class AppPaths:
             User-installable OutpostX form definitions and associated
             assets such as PDF templates.
 
-        restore/
-            Staged database restores and pre-restore safety backups.
+        backup/
+            Database backups, pre-restore safety backups,
+            and future automatic backups
             
         Notes:
         - Safe to call repeatedly.
@@ -255,6 +257,7 @@ class AppPaths:
         self.bspecs_dir.mkdir(parents=True, exist_ok=True)
         self.sounds_dir.mkdir(parents=True, exist_ok=True)
         self.forms_dir.mkdir(parents=True, exist_ok=True)       # #164
+        self.backup_dir.mkdir(parents=True, exist_ok=True)      # #212
         self.restore_dir.mkdir(parents=True, exist_ok=True)     # #212
 
     # TODO: DEBUG Only.  Remove when certain it works

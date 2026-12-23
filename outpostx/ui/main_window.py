@@ -1470,24 +1470,16 @@ class MainWindow(QtWidgets.QMainWindow):
             "Backup/last_directory", ""
         )
 
+        # #212
         backup_dir = (
             Path(str(last_dir)).expanduser()
             if last_dir else None
         )
 
-        # Fall back to the user's Documents directory.
+
+        # Fall back to the standard OutpostX backup directory.
         if backup_dir is None or not backup_dir.is_dir():
-            documents_dir = QtCore.QStandardPaths.writableLocation(
-                QtCore.QStandardPaths.StandardLocation.DocumentsLocation
-            )
-
-            backup_dir = (
-                Path(documents_dir)
-                if documents_dir else Path.home()
-            )
-
-        if not backup_dir.is_dir():
-            backup_dir = Path.home()
+            backup_dir = self.paths.backup_dir
 
         # Generate the proposed backup filename.
         proposed_path = backup_dir / default_backup_filename()

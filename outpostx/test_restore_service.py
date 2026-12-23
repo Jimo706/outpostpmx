@@ -24,6 +24,7 @@ import shutil
 import sqlite3
 import tempfile
 
+from datetime import datetime
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
@@ -42,6 +43,8 @@ from services.restore_service import (
     has_pending_restore,
     validate_pending_restore,
     cancel_pending_restore,
+    pre_restore_backup_path,
+    create_pre_restore_backup,    
 )
 
 # ----------------------------------------------------------------------
@@ -754,6 +757,11 @@ def run_tests(source: Path) -> None:
 
         # Run simulated failures and cleanup tests.
         run_staging_failure_tests(
+            reference,
+            test_dir,
+        )
+
+        run_safety_backup_tests(
             reference,
             test_dir,
         )
@@ -1992,6 +2000,284 @@ def run_staging_failure_tests(
         restaging_ok
         and staging_is_empty()
         and databases_unchanged(),
+    )
+
+# ----------------------------------------------------------------------
+# R3B: Pre-restore safety backup tests
+# ----------------------------------------------------------------------
+
+def run_safety_backup_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify pre-restore safety backup filename generation,
+    backup creation, validation, and failure handling.
+
+    All tests operate on disposable database copies.
+    """
+
+    print("\n--- R3B: Pre-restore safety backup tests ---")
+
+    work_dir = test_dir / "safety_backup_tests"
+    work_dir.mkdir()
+
+    backup_dir = work_dir / "backup"
+    backup_dir.mkdir()
+
+    operational = make_test_copy(
+        reference,
+        work_dir,
+        "operational.db",
+    )
+
+    original_hash = file_hash(operational)
+    original_content = database_content_hash(operational)
+
+    frozen_time = datetime(2026, 12, 23, 12, 0, 0)
+    stem = "OutpostX-PreRestore-20261223-120000"
+
+    # --------------------------------------------------------------
+    # Filename generation
+    # --------------------------------------------------------------
+
+    with patch.object(restore_service, "datetime") as mock_dt:
+        mock_dt.now.return_value = frozen_time
+
+        p1 = pre_restore_backup_path(backup_dir)
+
+        report(
+            "R3B-24: Correct safety backup filename",
+            p1 == backup_dir / f"{stem}.db",
+        )
+
+        report(
+            "R3B-25: Filename generation creates no file",
+            not p1.exists(),
+        )
+
+        p1.write_bytes(b"Existing backup 1")
+        p1_hash = file_hash(p1)
+
+        p2 = pre_restore_backup_path(backup_dir)
+
+        report(
+            "R3B-26: Single filename collision",
+            p2.name == f"{stem}-001.db",
+        )
+
+        p2.write_bytes(b"Existing backup 2")
+        p2_hash = file_hash(p2)
+
+        p3 = pre_restore_backup_path(backup_dir)
+
+        report(
+            "R3B-27: Multiple filename collisions",
+            p3.name == f"{stem}-002.db",
+        )
+
+        report(
+            "R3B-28: Existing backup contents preserved",
+            file_hash(p1) == p1_hash
+            and file_hash(p2) == p2_hash
+            and not p3.exists(),
+        )
+
+    expect_operation_error(
+        "R3B-29: Reject nonexistent backup directory",
+        lambda: pre_restore_backup_path(
+            work_dir / "missing_directory"
+        ),
+        "Backup directory does not exist",
+    )
+
+    # Remove filename test placeholders.
+    p1.unlink()
+    p2.unlink()
+
+    # --------------------------------------------------------------
+    # Successful safety backup creation
+    # --------------------------------------------------------------
+
+    with patch.object(restore_service, "datetime") as mock_dt:
+        mock_dt.now.return_value = frozen_time
+
+        safety1 = create_pre_restore_backup(
+            operational,
+            backup_dir,
+        )
+
+        report(
+            "R3B-30: Create safety backup",
+            safety1.is_file()
+            and safety1.name == f"{stem}.db",
+        )
+
+        expect_valid(
+            "R3B-31: Safety backup compatibility",
+            safety1,
+        )
+
+        report(
+            "R3B-32: Safety backup logical contents match",
+            database_content_hash(safety1)
+            == original_content,
+        )
+
+        safety1_hash = file_hash(safety1)
+
+        safety2 = create_pre_restore_backup(
+            operational,
+            backup_dir,
+        )
+
+        report(
+            "R3B-33: Multiple safety backups preserved",
+            safety2.is_file()
+            and safety2.name == f"{stem}-001.db"
+            and file_hash(safety1) == safety1_hash
+            and database_content_hash(safety2)
+            == original_content,
+        )
+
+    # --------------------------------------------------------------
+    # Invalid source and destination tests
+    # --------------------------------------------------------------
+
+    expect_operation_error(
+        "R3B-34: Reject missing operational database",
+        lambda: create_pre_restore_backup(
+            work_dir / "missing.db",
+            backup_dir,
+        ),
+        "Database file does not exist",
+    )
+
+    invalid_db = work_dir / "invalid.db"
+    invalid_db.write_text(
+        "This is not a SQLite database.",
+        encoding="utf-8",
+    )
+
+    expect_operation_error(
+        "R3B-35: Reject invalid operational database",
+        lambda: create_pre_restore_backup(
+            invalid_db,
+            backup_dir,
+        ),
+        "Pre-restore safety backup failed",
+    )
+
+    incompatible_db = make_test_copy(
+        reference,
+        work_dir,
+        "incompatible.db",
+    )
+
+    modify_database(
+        incompatible_db,
+        "DROP TABLE interface_profiles;",
+    )
+
+    expect_operation_error(
+        "R3B-36: Reject incompatible operational database",
+        lambda: create_pre_restore_backup(
+            incompatible_db,
+            backup_dir,
+        ),
+        "interface_profiles",
+    )
+
+    expect_operation_error(
+        "R3B-37: Reject missing backup destination",
+        lambda: create_pre_restore_backup(
+            operational,
+            work_dir / "missing_backup",
+        ),
+        "Backup directory does not exist",
+    )
+
+    # --------------------------------------------------------------
+    # Simulated backup creation failure
+    # --------------------------------------------------------------
+
+    files_before = set(backup_dir.iterdir())
+
+    with patch.object(
+        restore_service,
+        "backup_database",
+        side_effect=BackupError(
+            "Simulated safety backup creation failure"
+        ),
+    ):
+        expect_operation_error(
+            "R3B-38: Simulated backup creation failure",
+            lambda: create_pre_restore_backup(
+                operational,
+                backup_dir,
+            ),
+            "Simulated safety backup creation failure",
+        )
+
+    report(
+        "R3B-38A: Failed creation leaves backups unchanged",
+        set(backup_dir.iterdir()) == files_before
+        and file_hash(safety1) == safety1_hash,
+    )
+
+    # --------------------------------------------------------------
+    # Simulated post-backup compatibility validation failure
+    # --------------------------------------------------------------
+
+    real_validate = restore_service.validate_restore_compatibility
+
+    def simulated_validation_failure(db_path):
+        if Path(db_path).resolve() == operational.resolve():
+            real_validate(db_path)
+        else:
+            raise RestoreError(
+                "Simulated safety backup validation failure"
+            )
+
+    files_before = set(backup_dir.iterdir())
+
+    with patch.object(
+        restore_service,
+        "validate_restore_compatibility",
+        side_effect=simulated_validation_failure,
+    ):
+        expect_operation_error(
+            "R3B-39: Simulated safety backup validation failure",
+            lambda: create_pre_restore_backup(
+                operational,
+                backup_dir,
+            ),
+            "Simulated safety backup validation failure",
+        )
+
+    files_after = set(backup_dir.iterdir())
+    retained_files = files_after - files_before
+
+    report(
+        "R3B-40: Failed validation retains published backup",
+        len(retained_files) == 1
+        and all(p.is_file() for p in retained_files)
+        and files_before.issubset(files_after)
+        and file_hash(safety1) == safety1_hash,
+    )
+
+    # --------------------------------------------------------------
+    # Final operational database protection checks
+    # --------------------------------------------------------------
+
+    report(
+        "R3B-41: Operational database physical contents unchanged",
+        file_hash(operational) == original_hash,
+    )
+
+    report(
+        "R3B-42: Operational database logical contents unchanged",
+        database_content_hash(operational) == original_content,
     )
 
 

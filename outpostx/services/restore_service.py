@@ -453,8 +453,7 @@ def _calculate_sha256(file_path: Path) -> str:
 
 def _path_exists(path: Path) -> bool:
     """
-    Detect an existing path, including a dangling symbolic link.
-    
+    Detect an existing path, including a dangling symbolic link.  
     """
 
     return path.exists() or path.is_symlink()
@@ -472,6 +471,94 @@ def _same_file(first: Path, second: Path) -> bool:
         return first.samefile(second)
 
     return False
+
+# ----------------------------------------------------------------------
+# Pre-restore safety backup filename
+# ----------------------------------------------------------------------
+
+def pre_restore_backup_path(backup_dir: Path | str) -> Path:
+    """
+    Generate an available pre-restore safety backup path.
+
+    Use a timestamped filename. If the filename already exists,
+    append a sequence number to avoid overwriting an existing backup.
+
+    This function does not create the backup file.
+    """
+
+    directory = Path(backup_dir).expanduser().resolve()
+
+    if not directory.is_dir():
+        raise RestoreError(
+            f"Backup directory does not exist:\n{directory}"
+        )
+
+    timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    stem = f"OutpostX-PreRestore-{timestamp}"
+
+    candidate = directory / f"{stem}.db"
+
+    sequence = 1
+
+    while _path_exists(candidate):
+        candidate = directory / f"{stem}-{sequence:03d}.db"
+        sequence += 1
+
+    return candidate
+
+# ----------------------------------------------------------------------
+# Pre-restore safety backup creation
+# ----------------------------------------------------------------------
+
+def create_pre_restore_backup(
+    operational_db_path: Path | str,
+    backup_dir: Path | str,
+) -> Path:
+    """
+    Create and verify a pre-restore safety backup of a healthy
+    operational OutpostX database.
+
+    The operational database is not modified.
+
+    The safety backup is retained for possible recovery
+    if the subsequent database restoration fails.
+
+    Returns:
+        Path to the verified safety backup.
+
+    Raises:
+        RestoreError if the safety backup cannot be created
+        or fails validation.
+    """
+
+    try:
+        operational = (
+            Path(operational_db_path).expanduser().resolve()
+        )
+
+        # Verify that the operational database is healthy
+        # and compatible with OutpostX.
+        validate_restore_compatibility(operational)
+
+        # Generate an available safety backup filename.
+        backup_path = pre_restore_backup_path(backup_dir)
+
+        # Create a complete, verified SQLite backup.
+        completed_path = backup_database(
+            source_path=operational,
+            backup_path=backup_path,
+        )
+
+        # Verify that the safety backup is suitable
+        # for subsequent database recovery.
+        validate_restore_compatibility(completed_path)
+
+        return completed_path
+
+    except (RestoreError, BackupError, OSError, RuntimeError) as exc:
+        raise RestoreError(
+            f"Pre-restore safety backup failed:\n\n{exc}"
+        ) from exc
 
 
 def _write_pending_manifest(

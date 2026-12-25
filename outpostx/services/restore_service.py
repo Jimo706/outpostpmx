@@ -20,6 +20,7 @@ import json
 import os
 import sqlite3
 import tempfile
+import time
 
 from contextlib import closing
 from datetime import datetime, timezone
@@ -36,6 +37,66 @@ class RestoreError(RuntimeError):
     """Raised when a database restore or compatibility check fails."""
     pass
 
+class DatabaseReplacementError(RestoreError):
+    """
+    Raised when database content replacement fails.
+
+    replacement_started indicates whether the destination
+    database may have been modified.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        replacement_started: bool,
+    ):
+        super().__init__(message)
+
+        self.replacement_started = replacement_started
+
+
+class RestoreRecoveredError(RestoreError):
+    """
+    Raised when database restoration fails but automatic
+    recovery successfully restores and validates the
+    original operational database.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        safety_backup_path: Path,
+        restore_error: Exception,
+    ):
+        super().__init__(message)
+
+        self.safety_backup_path = safety_backup_path
+        self.restore_error = restore_error
+
+
+class RestoreRecoveryFailedError(RestoreError):
+    """
+    Raised when both database restoration and automatic
+    recovery fail.
+
+    The operational database must not be considered safe
+    for normal OutpostX operation.
+    """
+
+    def __init__(
+        self,
+        message: str,
+        safety_backup_path: Path | None,
+        restore_error: Exception,
+        recovery_error: Exception,
+    ):
+        super().__init__(message)
+
+        self.safety_backup_path = safety_backup_path
+        self.restore_error = restore_error
+        self.recovery_error = recovery_error
+
+
 # ----------------------------------------------------------------------
 # Restore staging configuration
 # ----------------------------------------------------------------------
@@ -44,6 +105,19 @@ _PENDING_DATABASE_FILENAME = "pending_restore.db"
 _PENDING_MANIFEST_FILENAME = "pending_restore.json"
 
 _RESTORE_FORMAT_VERSION = 1
+
+# ----------------------------------------------------------------------
+# Database replacement configuration
+# ----------------------------------------------------------------------
+
+_REPLACEMENT_BUSY_TIMEOUT = 1.0
+_REPLACEMENT_LOCK_TIMEOUT = 10.0
+_REPLACEMENT_RETRY_INTERVAL = 0.1
+_REPLACEMENT_PAGES_PER_STEP = 128
+
+# SQLite result codes for Python 3.10 compatibility.
+_SQLITE_BUSY = 5
+_SQLITE_LOCKED = 6
 
 # ----------------------------------------------------------------------
 # Required database schema
@@ -558,6 +632,269 @@ def create_pre_restore_backup(
     except (RestoreError, BackupError, OSError, RuntimeError) as exc:
         raise RestoreError(
             f"Pre-restore safety backup failed:\n\n{exc}"
+        ) from exc
+
+# ----------------------------------------------------------------------
+# Database content replacement
+# ----------------------------------------------------------------------
+
+def _replace_database_contents(
+    source_path: Path | str,
+    destination_path: Path | str,
+) -> None:
+    """
+    Replace the contents of an existing SQLite database
+    using the SQLite Backup API.
+
+    The source database is opened read-only.
+
+    The destination database must already exist.
+
+    IMPORTANT:
+        This is a destructive operation against the destination.
+
+        The caller is responsible for:
+        - Ensuring exclusive operational access.
+        - Creating a verified safety backup.
+        - Recording restore progress.
+        - Validating the replacement results.
+        - Recovering from replacement failures.
+
+    Raises:
+        RestoreError if database replacement fails.
+    """
+
+    replacement_started = False
+
+    try:
+        source = Path(source_path).expanduser().resolve()
+        destination = (
+            Path(destination_path).expanduser().resolve()
+        )
+
+        # --------------------------------------------------------------
+        # Validate replacement prerequisites.
+        # --------------------------------------------------------------
+
+        if not source.is_file():
+            raise RestoreError(
+                "Replacement source database does not exist:\n"
+                f"{source}"
+            )
+
+        if not destination.is_file():
+            raise RestoreError(
+                "Replacement destination database does not exist:\n"
+                f"{destination}"
+            )
+
+        if _same_file(source, destination):
+            raise RestoreError(
+                "Replacement source and destination refer "
+                "to the same physical database."
+            )
+
+        # Reject unexpected SQLite sidecar files.
+        # Never remove them as part of replacement.
+
+        for database in (source, destination):
+
+            for suffix in ("-journal", "-wal", "-shm"):
+
+                sidecar = database.with_name(
+                    database.name + suffix
+                )
+
+                if _path_exists(sidecar):
+                    raise RestoreError(
+                        "An unexpected SQLite sidecar file exists:\n"
+                        f"{sidecar}"
+                    )
+
+        # Verify that the replacement source is suitable
+        # for use by OutpostX.
+
+        validate_restore_compatibility(source)
+
+        # --------------------------------------------------------------
+        # Replace destination database contents.
+        # --------------------------------------------------------------
+
+        source_uri = source.as_uri() + "?mode=ro"
+        destination_uri = destination.as_uri() + "?mode=rw"
+
+        progress_callback = (
+            _create_replacement_progress_callback()
+        )
+
+        with closing(
+            sqlite3.connect(
+                source_uri,
+                uri=True,
+                timeout=_REPLACEMENT_BUSY_TIMEOUT,
+            )
+        ) as source_conn:
+
+            with closing(
+                sqlite3.connect(
+                    destination_uri,
+                    uri=True,
+                    timeout=_REPLACEMENT_BUSY_TIMEOUT,
+                )
+            ) as destination_conn:
+
+                destination_conn.execute(
+                    "PRAGMA synchronous = FULL;"
+                )
+
+                replacement_started = True
+
+                source_conn.backup(
+                    destination_conn,
+                    pages=_REPLACEMENT_PAGES_PER_STEP,
+                    progress=progress_callback,
+                    sleep=_REPLACEMENT_RETRY_INTERVAL,
+                )
+
+    except RestoreError as exc:
+        raise DatabaseReplacementError(
+            str(exc),
+            replacement_started=replacement_started,
+        ) from exc
+
+    except Exception as exc:
+        raise DatabaseReplacementError(
+            f"Database content replacement failed:\n\n{exc}",
+            replacement_started=replacement_started,
+        ) from exc
+
+
+def _create_replacement_progress_callback():
+    """
+    Create a SQLite Backup API progress callback that
+    limits continuous database lock contention.
+
+    Successful backup steps reset the lock timer.
+
+    Each replacement operation receives its own callback
+    and independent lock timer.
+    """
+
+    lock_started_at = None
+
+    def progress(
+        status: int,
+        remaining: int,
+        total: int,
+    ) -> None:
+
+        nonlocal lock_started_at
+
+        if status in (
+            _SQLITE_BUSY,
+            _SQLITE_LOCKED,
+        ):
+
+            now = time.monotonic()
+
+            if lock_started_at is None:
+                lock_started_at = now
+
+            elif (
+                now - lock_started_at
+                >= _REPLACEMENT_LOCK_TIMEOUT
+            ):
+                raise RestoreError(
+                    "Database replacement timed out while "
+                    "waiting for a SQLite database lock."
+                )
+
+        else:
+
+            # A successful backup step indicates that
+            # continuous lock contention has ended.
+
+            lock_started_at = None
+
+    return progress
+
+
+# ----------------------------------------------------------------------
+# Database rollback and recovery
+# ----------------------------------------------------------------------
+
+def _rollback_database(
+    operational_db_path: Path | str,
+    safety_backup_path: Path | str,
+) -> None:
+    """
+    Recover an operational database from a verified
+    pre-restore safety backup.
+
+    The safety backup is opened read-only and retained.
+
+    No restore staging files are removed.
+
+    Raises:
+        RestoreError if database recovery cannot be
+        completed or validated.
+    """
+
+    try:
+        operational = (
+            Path(operational_db_path).expanduser().resolve()
+        )
+
+        safety_backup = (
+            Path(safety_backup_path).expanduser().resolve()
+        )
+
+        # --------------------------------------------------------------
+        # Verify recovery prerequisites.
+        # --------------------------------------------------------------
+
+        if not safety_backup.is_file():
+            raise RestoreError(
+                "Pre-restore safety backup does not exist:\n"
+                f"{safety_backup}"
+            )
+
+        if not operational.is_file():
+            raise RestoreError(
+                "Operational database does not exist:\n"
+                f"{operational}"
+            )
+
+        if _same_file(safety_backup, operational):
+            raise RestoreError(
+                "The safety backup and operational database "
+                "refer to the same physical file."
+            )
+
+        # --------------------------------------------------------------
+        # Revalidate the safety backup before using it.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(safety_backup)
+
+        # --------------------------------------------------------------
+        # Recover the original operational database contents.
+        # --------------------------------------------------------------
+
+        _replace_database_contents(
+            source_path=safety_backup,
+            destination_path=operational,
+        )
+
+        # --------------------------------------------------------------
+        # Validate the recovered operational database.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(operational)
+
+    except Exception as exc:
+        raise RestoreError(
+            f"Database rollback failed:\n\n{exc}"
         ) from exc
 
 
@@ -1191,3 +1528,208 @@ def cancel_pending_restore(
         raise RestoreError(
             f"Pending restore cancellation failed:\n{exc}"
         ) from exc
+
+
+# ----------------------------------------------------------------------
+# Restore an existing operational database
+# ----------------------------------------------------------------------
+
+def restore_existing_database(
+    operational_db_path: Path | str,
+    restore_dir: Path | str,
+    backup_dir: Path | str,
+) -> Path:
+    """
+    Restore an existing healthy OutpostX operational database
+    from a previously staged database backup.
+
+    A verified pre-restore safety backup is created before
+    replacing the operational database contents.
+
+    IMPORTANT:
+        Development implementation for disposable database
+        testing only.
+
+        Automatic rollback is attempted if database
+        replacement or post-replacement validation fails.
+
+        Persistent restore-state tracking must be
+        implemented before production use.
+
+    Returns:
+        Path to the verified pre-restore safety backup.
+
+    Raises:
+        RestoreError:
+            Restoration could not proceed before database
+            replacement began.
+
+        RestoreRecoveredError:
+            Restoration failed, but automatic recovery
+            successfully restored and validated the
+            original operational database.
+
+        RestoreRecoveryFailedError:
+            Restoration failed and automatic recovery
+            could not be completed or validated.
+            Normal OutpostX operation must not continue.
+    """
+
+    safety_backup = None
+    replacement_started = False
+
+    try:
+        operational = (
+            Path(operational_db_path).expanduser().resolve()
+        )
+
+        directory = Path(restore_dir).expanduser().resolve()
+
+        # --------------------------------------------------------------
+        # Validate the pending restore.
+        # --------------------------------------------------------------
+
+        staged_database = validate_pending_restore(directory)
+
+        # --------------------------------------------------------------
+        # Validate the operational database.
+        # --------------------------------------------------------------
+
+        if not operational.is_file():
+            raise RestoreError(
+                "Operational database does not exist:\n"
+                f"{operational}"
+            )
+
+        if _same_file(staged_database, operational):
+            raise RestoreError(
+                "The staged database and operational database "
+                "refer to the same physical file."
+            )
+
+        validate_restore_compatibility(operational)
+
+        # --------------------------------------------------------------
+        # Create and verify the pre-restore safety backup.
+        # --------------------------------------------------------------
+
+        safety_backup = create_pre_restore_backup(
+            operational_db_path=operational,
+            backup_dir=backup_dir,
+        )
+
+        # --------------------------------------------------------------
+        # Revalidate the pending restore immediately before
+        # replacing the operational database.
+        # --------------------------------------------------------------
+
+        staged_database = validate_pending_restore(directory)
+
+        # --------------------------------------------------------------
+        # TODO R3G:
+        # Persist RESTORING state and safety backup information
+        # before modifying the operational database.
+        # --------------------------------------------------------------
+
+        # --------------------------------------------------------------
+        # Replace the operational database contents.
+        # --------------------------------------------------------------
+
+        try:
+            _replace_database_contents(
+                source_path=staged_database,
+                destination_path=operational,
+            )
+
+        except DatabaseReplacementError as exc:
+            replacement_started = exc.replacement_started
+            raise
+
+        except Exception:
+            # Conservatively assume that replacement may
+            # have occurred if an unexpected error escapes.
+            replacement_started = True
+            raise
+
+        replacement_started = True
+
+        # --------------------------------------------------------------
+        # Validate the restored operational database.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(operational)
+
+        # --------------------------------------------------------------
+        # TODO R3F:
+        # Perform post-restore processing and final validation.
+        #
+        # TODO R3G:
+        # Record successful restoration before staging cleanup.
+        # --------------------------------------------------------------
+
+        return safety_backup
+
+    except Exception as exc:
+
+        # --------------------------------------------------------------
+        # Failure before database replacement.
+        # --------------------------------------------------------------
+
+        if not replacement_started:
+            raise RestoreError(
+                "Database restoration could not proceed:\n\n"
+                f"{exc}"
+            ) from exc
+
+        # --------------------------------------------------------------
+        # Database replacement may have modified the
+        # operational database. Attempt automatic recovery.
+        # --------------------------------------------------------------
+
+        try:
+            if safety_backup is None:
+                raise RestoreError(
+                    "No pre-restore safety backup is available."
+                )
+
+            _rollback_database(
+                operational_db_path=operational,
+                safety_backup_path=safety_backup,
+            )
+
+        except Exception as rollback_error:
+
+            # ----------------------------------------------------------
+            # Both restoration and recovery failed.
+            # Preserve all available recovery files.
+            # ----------------------------------------------------------
+
+            raise RestoreRecoveryFailedError(
+                "CRITICAL: Database restoration and "
+                "automatic recovery failed.\n\n"
+                f"Restore error:\n{exc}\n\n"
+                f"Recovery error:\n{rollback_error}\n\n"
+                "The operational database may be unusable.\n\n"
+                "Pre-restore safety backup:\n"
+                f"{safety_backup}\n\n"
+                "Do not continue normal OutpostX operation.",
+                safety_backup_path=safety_backup,
+                restore_error=exc,
+                recovery_error=rollback_error,
+            ) from rollback_error
+
+        # --------------------------------------------------------------
+        # Restoration failed, but recovery succeeded.
+        # --------------------------------------------------------------
+
+        raise RestoreRecoveredError(
+            "Database restoration failed:\n\n"
+            f"{exc}\n\n"
+            "Automatic recovery completed successfully.\n"
+            "The original operational database contents "
+            "have been restored and validated.\n\n"
+            "Pre-restore safety backup:\n"
+            f"{safety_backup}",
+            safety_backup_path=safety_backup,
+            restore_error=exc,
+        ) from exc    

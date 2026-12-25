@@ -23,6 +23,7 @@ import os
 import shutil
 import sqlite3
 import tempfile
+import time
 
 from datetime import datetime
 from contextlib import closing
@@ -44,7 +45,11 @@ from services.restore_service import (
     validate_pending_restore,
     cancel_pending_restore,
     pre_restore_backup_path,
-    create_pre_restore_backup,    
+    create_pre_restore_backup,
+    DatabaseReplacementError,    
+    restore_existing_database,
+    RestoreRecoveredError,
+    RestoreRecoveryFailedError,
 )
 
 # ----------------------------------------------------------------------
@@ -736,35 +741,20 @@ def run_tests(source: Path) -> None:
 
         print(f"Reference database: {reference}")
 
-        # Run the destructive and nondestructive tests.
-        run_compatibility_tests(
-            source,
-            reference,
-            test_dir,
-        )
 
-        # Run restore staging and source protection tests.
-        run_staging_tests(
-            reference,
-            test_dir,
-        )
+        # Sequence thfougo all automated restore tests
+        run_compatibility_tests(source, reference, test_dir)    # Run the destructive and nondestructive tests.
+        run_staging_tests(reference, test_dir)                  # Run restore staging and source protection tests.
+        run_manifest_tests(reference, test_dir)                 # Run manifest validation and cancellation tests.
+        run_staging_failure_tests(reference, test_dir)          # Run simulated failures and cleanup tests.
+        run_safety_backup_tests(reference, test_dir)
+        run_replacement_tests(reference, test_dir)
+        run_restore_orchestration_tests(reference, test_dir)
+        run_lock_handling_tests(reference, test_dir)
+        run_successful_recovery_tests(reference, test_dir)
+        run_failed_recovery_tests(reference, test_dir)
+        run_exception_regression_tests(reference, test_dir)        
 
-        # Run manifest validation and cancellation tests.
-        run_manifest_tests(
-            reference,
-            test_dir,
-        )
-
-        # Run simulated failures and cleanup tests.
-        run_staging_failure_tests(
-            reference,
-            test_dir,
-        )
-
-        run_safety_backup_tests(
-            reference,
-            test_dir,
-        )
 
     # ------------------------------------------------------------------
     # R1-23: Original source database file unchanged
@@ -2278,6 +2268,4803 @@ def run_safety_backup_tests(
     report(
         "R3B-42: Operational database logical contents unchanged",
         database_content_hash(operational) == original_content,
+    )
+
+
+# ----------------------------------------------------------------------
+# R3C-6A - Database replacement and prerequisite tests
+# ----------------------------------------------------------------------
+
+def run_replacement_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify database content replacement and prerequisite
+    protection using disposable database copies.
+
+    The original reference database must remain unchanged.
+    """
+
+    print()
+    print("=" * 70)
+    print("R3C-6A - Database replacement and prerequisites")
+    print("=" * 70)
+
+    work_dir = test_dir / "replacement_tests"
+    work_dir.mkdir()
+
+    # --------------------------------------------------------------
+    # Prepare independent source and destination databases.
+    # --------------------------------------------------------------
+
+    reference_hash = file_hash(reference)
+    reference_content = database_content_hash(reference)
+
+    source = make_test_copy(
+        reference,
+        work_dir,
+        "replacement_source.db",
+    )
+
+    destination = make_test_copy(
+        reference,
+        work_dir,
+        "replacement_destination.db",
+    )
+
+    modify_database(
+        source,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C REPLACEMENT SOURCE TEST', NULL);
+        """,
+    )
+
+    modify_database(
+        destination,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C REPLACEMENT DESTINATION TEST', NULL);
+        """,
+    )
+
+    source_hash = file_hash(source)
+    source_content = database_content_hash(source)
+    destination_content = database_content_hash(destination)
+
+    # Preserve the original destination for reverse replacement.
+
+    original_destination = work_dir / "original_destination.db"
+
+    backup_database(
+        destination,
+        original_destination,
+    )
+
+    original_destination_hash = file_hash(original_destination)
+
+    replace_database = restore_service._replace_database_contents
+
+    # --------------------------------------------------------------
+    # Internal test helpers.
+    # --------------------------------------------------------------
+
+    def folder_exists(db_path, folder_name):
+
+        with closing(open_readonly(db_path)) as conn:
+
+            row = conn.execute(
+                """
+                SELECT COUNT(*)
+                FROM folders
+                WHERE name = ?
+                AND parentidx IS NULL;
+                """,
+                (folder_name,),
+            ).fetchone()
+
+        return row[0] == 1
+
+    def expect_replacement_error(
+        description,
+        source_path,
+        destination_path,
+        expected_text,
+    ):
+        """
+        Verify that a replacement prerequisite failure
+        raises DatabaseReplacementError and reports that
+        replacement has not started.
+        """
+
+        try:
+
+            replace_database(
+                source_path,
+                destination_path,
+            )
+
+        except DatabaseReplacementError as exc:
+
+            success = (
+                expected_text.lower() in str(exc).lower()
+                and exc.replacement_started is False
+            )
+
+            report(description, success)
+
+            print(f"    {exc}")
+            print(
+                "    Replacement started:",
+                exc.replacement_started,
+            )
+
+        except Exception as exc:
+
+            report(description, False)
+
+            print(
+                "    Unexpected exception:",
+                type(exc).__name__,
+                str(exc),
+            )
+
+        else:
+
+            report(description, False)
+
+            print("    Replacement unexpectedly succeeded.")
+
+    # --------------------------------------------------------------
+    # R3C-A01 - Successful replacement.
+    # --------------------------------------------------------------
+
+    replace_database(source, destination)
+
+    report(
+        "R3C-A01 - Successful database content replacement",
+        (
+            source_content != destination_content
+            and database_content_hash(destination)
+                == source_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A02 - Validate the replacement database.
+    # --------------------------------------------------------------
+
+    expect_valid(
+        "R3C-A02 - Replacement database is compatible",
+        destination,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A03 - Verify replacement rather than merging.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A03 - Database contents replaced, not merged",
+        (
+            folder_exists(
+                destination,
+                "R3C REPLACEMENT SOURCE TEST",
+            )
+            and not folder_exists(
+                destination,
+                "R3C REPLACEMENT DESTINATION TEST",
+            )
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A04 - Physical source protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A04 - Replacement source physically unchanged",
+        file_hash(source) == source_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A05 - Logical source protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A05 - Replacement source logically unchanged",
+        database_content_hash(source) == source_content,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A06 - Reverse replacement.
+    # --------------------------------------------------------------
+
+    replace_database(
+        original_destination,
+        destination,
+    )
+
+    report(
+        "R3C-A06 - Successful reverse replacement",
+        (
+            database_content_hash(destination)
+                == destination_content
+            and folder_exists(
+                destination,
+                "R3C REPLACEMENT DESTINATION TEST",
+            )
+            and not folder_exists(
+                destination,
+                "R3C REPLACEMENT SOURCE TEST",
+            )
+        ),
+    )
+
+    # Capture the destination fingerprint before testing
+    # unsuccessful replacement attempts.
+
+    destination_hash = file_hash(destination)
+
+    # --------------------------------------------------------------
+    # R3C-A07 - Missing source.
+    # --------------------------------------------------------------
+
+    missing_source = work_dir / "missing_source.db"
+
+    expect_replacement_error(
+        "R3C-A07 - Missing replacement source rejected",
+        missing_source,
+        destination,
+        "source database does not exist",
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A08 - Missing destination.
+    # --------------------------------------------------------------
+
+    missing_destination = work_dir / "missing_destination.db"
+
+    expect_replacement_error(
+        "R3C-A08 - Missing replacement destination rejected",
+        source,
+        missing_destination,
+        "destination database does not exist",
+    )
+
+    report(
+        "R3C-A08A - Missing destination was not created",
+        not missing_destination.exists(),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A09 - Identical database paths.
+    # --------------------------------------------------------------
+
+    expect_replacement_error(
+        "R3C-A09 - Identical database paths rejected",
+        source,
+        source,
+        "same physical database",
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A10 - Hard link to the same physical database.
+    # --------------------------------------------------------------
+
+    alias = work_dir / "replacement_alias.db"
+
+    os.link(source, alias)
+
+    try:
+
+        expect_replacement_error(
+            "R3C-A10 - Same physical database rejected",
+            source,
+            alias,
+            "same physical database",
+        )
+
+    finally:
+
+        alias.unlink(missing_ok=True)
+
+    # --------------------------------------------------------------
+    # R3C-A11 - Invalid SQLite source.
+    # --------------------------------------------------------------
+
+    invalid_source = work_dir / "invalid_source.db"
+
+    invalid_source.write_bytes(
+        b"This is not a SQLite database."
+    )
+
+    invalid_hash = file_hash(invalid_source)
+
+    expect_replacement_error(
+        "R3C-A11 - Invalid replacement source rejected",
+        invalid_source,
+        destination,
+        "database",
+    )
+
+    report(
+        "R3C-A11A - Invalid source remains unchanged",
+        file_hash(invalid_source) == invalid_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A12 - Incompatible OutpostX source.
+    # --------------------------------------------------------------
+
+    incompatible_source = make_test_copy(
+        reference,
+        work_dir,
+        "incompatible_source.db",
+    )
+
+    modify_database(
+        incompatible_source,
+        "DROP TABLE interface_profiles;",
+    )
+
+    incompatible_hash = file_hash(incompatible_source)
+
+    expect_replacement_error(
+        "R3C-A12 - Incompatible replacement source rejected",
+        incompatible_source,
+        destination,
+        "interface_profiles",
+    )
+
+    report(
+        "R3C-A12A - Incompatible source remains unchanged",
+        file_hash(incompatible_source) == incompatible_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A13 through R3C-A18 - SQLite sidecar protection.
+    #
+    # Test each sidecar type independently against both
+    # the source and destination database.
+    #
+    # These are deliberately created test files, not active
+    # SQLite transaction files.
+    # --------------------------------------------------------------
+
+    sidecar_tests = (
+        ("R3C-A13", source, "-journal", "Source"),
+        ("R3C-A14", source, "-wal", "Source"),
+        ("R3C-A15", source, "-shm", "Source"),
+        ("R3C-A16", destination, "-journal", "Destination"),
+        ("R3C-A17", destination, "-wal", "Destination"),
+        ("R3C-A18", destination, "-shm", "Destination"),
+    )
+
+    for test_id, database, suffix, role in sidecar_tests:
+
+        sidecar = database.with_name(
+            database.name + suffix
+        )
+
+        sidecar.write_bytes(
+            b"Simulated SQLite sidecar file."
+        )
+
+        sidecar_hash = file_hash(sidecar)
+
+        try:
+
+            expect_replacement_error(
+                f"{test_id} - {role} {suffix} rejected",
+                source,
+                destination,
+                "unexpected SQLite sidecar file",
+            )
+
+            report(
+                f"{test_id}A - Sidecar file preserved",
+                (
+                    sidecar.is_file()
+                    and file_hash(sidecar) == sidecar_hash
+                ),
+            )
+
+        finally:
+
+            sidecar.unlink(missing_ok=True)
+
+    # --------------------------------------------------------------
+    # R3C-A19 - Destination protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A19 - Destination physically unchanged after failures",
+        file_hash(destination) == destination_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A20 - Destination logical protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A20 - Destination logically unchanged after failures",
+        database_content_hash(destination)
+            == destination_content,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A21 - Source protection after all tests.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A21 - Replacement source remains protected",
+        (
+            file_hash(source) == source_hash
+            and database_content_hash(source)
+                == source_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A22 - Reverse replacement source protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A22 - Original destination backup remains protected",
+        (
+            file_hash(original_destination)
+                == original_destination_hash
+            and database_content_hash(original_destination)
+                == destination_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A23 - Reference database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-A23 - Reference database remains protected",
+        (
+            file_hash(reference) == reference_hash
+            and database_content_hash(reference)
+                == reference_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-A24 - Final destination compatibility.
+    # --------------------------------------------------------------
+
+    expect_valid(
+        "R3C-A24 - Final destination database is compatible",
+        destination,
+    )
+
+
+# ----------------------------------------------------------------------
+# R3C-6B - Restore orchestration and safety backup protection
+# ----------------------------------------------------------------------
+
+def run_restore_orchestration_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify orchestration of an existing operational database
+    restoration using disposable database copies.
+
+    Verify that restoration prerequisites are enforced,
+    safety backups are created before replacement, and
+    protected database files remain unchanged.
+    """
+
+    print()
+    print("=" * 70)
+    print("R3C-6B - Restore orchestration and safety backup protection")
+    print("=" * 70)
+
+    work_dir = test_dir / "orchestration_tests"
+    work_dir.mkdir()
+
+    backup_dir = work_dir / "backup"
+    restore_dir = work_dir / "restore"
+
+    backup_dir.mkdir()
+    restore_dir.mkdir()
+
+    # --------------------------------------------------------------
+    # Prepare independent test databases.
+    # --------------------------------------------------------------
+
+    reference_hash = file_hash(reference)
+    reference_content = database_content_hash(reference)
+
+    source = make_test_copy(
+        reference,
+        work_dir,
+        "selected_backup.db",
+    )
+
+    operational = make_test_copy(
+        reference,
+        work_dir,
+        "operational.db",
+    )
+
+    modify_database(
+        source,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C ORCHESTRATION SOURCE TEST', NULL);
+        """,
+    )
+
+    modify_database(
+        operational,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C ORCHESTRATION OPERATIONAL TEST', NULL);
+        """,
+    )
+
+    source_hash = file_hash(source)
+    source_content = database_content_hash(source)
+
+    operational_hash = file_hash(operational)
+    operational_content = database_content_hash(operational)
+
+    staged = restore_dir / "pending_restore.db"
+    manifest = restore_dir / "pending_restore.json"
+
+    real_replace = restore_service._replace_database_contents
+
+    real_validate_pending = (
+        restore_service.validate_pending_restore
+    )
+
+    real_create_safety = (
+        restore_service.create_pre_restore_backup
+    )
+
+    # --------------------------------------------------------------
+    # Internal test helpers.
+    # --------------------------------------------------------------
+
+    def attempt_restore(
+        operational_path=operational,
+        safety_directory=backup_dir,
+    ):
+
+        return restore_existing_database(
+            operational_db_path=operational_path,
+            restore_dir=restore_dir,
+            backup_dir=safety_directory,
+        )
+
+    def operational_unchanged():
+
+        return (
+            file_hash(operational) == operational_hash
+            and database_content_hash(operational)
+                == operational_content
+        )
+
+    def source_unchanged():
+
+        return (
+            file_hash(source) == source_hash
+            and database_content_hash(source)
+                == source_content
+        )
+
+    def backup_inventory():
+
+        return {
+            path: file_hash(path)
+            for path in backup_dir.glob(
+                "OutpostX-PreRestore-*.db"
+            )
+        }
+
+    def fresh_stage():
+
+        cancel_pending_restore(restore_dir)
+
+        return stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+    def expect_orchestration_error(
+        description,
+        operation,
+        expected_text,
+    ):
+        """
+        Verify that a prerequisite failure raises the
+        general RestoreError without invoking replacement
+        or automatic rollback.
+        """
+
+        with patch.object(
+            restore_service,
+            "_replace_database_contents",
+            wraps=real_replace,
+        ) as replacement_mock, patch.object(
+            restore_service,
+            "_rollback_database",
+        ) as rollback_mock:
+
+            try:
+
+                operation()
+
+            except RestoreError as exc:
+
+                success = (
+                    type(exc) is RestoreError
+                    and expected_text.lower()
+                        in str(exc).lower()
+                    and replacement_mock.call_count == 0
+                    and rollback_mock.call_count == 0
+                )
+
+                report(description, success)
+
+                print(f"    {exc}")
+
+                print(
+                    "    Replacement calls:",
+                    replacement_mock.call_count,
+                )
+
+                print(
+                    "    Rollback calls:",
+                    rollback_mock.call_count,
+                )
+
+            except Exception as exc:
+
+                report(description, False)
+
+                print(
+                    "    Unexpected exception:",
+                    type(exc).__name__,
+                    str(exc),
+                )
+
+            else:
+
+                report(description, False)
+
+                print(
+                    "    Restoration unexpectedly succeeded."
+                )
+
+    # --------------------------------------------------------------
+    # R3C-B01 - No pending restore.
+    # --------------------------------------------------------------
+
+    expect_orchestration_error(
+        "R3C-B01 - No pending restore rejected",
+        attempt_restore,
+        "No pending database restore",
+    )
+
+    # Create a valid pending restore for subsequent tests.
+
+    fresh_stage()
+
+    # --------------------------------------------------------------
+    # R3C-B02 - Missing operational database.
+    # --------------------------------------------------------------
+
+    missing_operational = (
+        work_dir / "missing_operational.db"
+    )
+
+    expect_orchestration_error(
+        "R3C-B02 - Missing operational database rejected",
+        lambda: attempt_restore(
+            operational_path=missing_operational,
+        ),
+        "Operational database does not exist",
+    )
+
+    report(
+        "R3C-B02A - Missing operational database not created",
+        not missing_operational.exists(),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B03 - Invalid operational database.
+    # --------------------------------------------------------------
+
+    invalid_operational = (
+        work_dir / "invalid_operational.db"
+    )
+
+    invalid_operational.write_bytes(
+        b"This is not a SQLite database."
+    )
+
+    invalid_hash = file_hash(invalid_operational)
+
+    expect_orchestration_error(
+        "R3C-B03 - Invalid operational database rejected",
+        lambda: attempt_restore(
+            operational_path=invalid_operational,
+        ),
+        "Database validation failed",
+    )
+
+    report(
+        "R3C-B03A - Invalid operational database unchanged",
+        file_hash(invalid_operational) == invalid_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B04 - Incompatible operational database.
+    # --------------------------------------------------------------
+
+    incompatible_operational = make_test_copy(
+        reference,
+        work_dir,
+        "incompatible_operational.db",
+    )
+
+    modify_database(
+        incompatible_operational,
+        "DROP TABLE interface_profiles;",
+    )
+
+    incompatible_hash = file_hash(
+        incompatible_operational
+    )
+
+    expect_orchestration_error(
+        "R3C-B04 - Incompatible operational database rejected",
+        lambda: attempt_restore(
+            operational_path=incompatible_operational,
+        ),
+        "interface_profiles",
+    )
+
+    report(
+        "R3C-B04A - Incompatible operational database unchanged",
+        file_hash(incompatible_operational)
+            == incompatible_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B05 - Staged and operational database identity.
+    # --------------------------------------------------------------
+
+    staged_hash = file_hash(staged)
+
+    expect_orchestration_error(
+        "R3C-B05 - Staged and operational identity conflict rejected",
+        lambda: attempt_restore(
+            operational_path=staged,
+        ),
+        "same physical file",
+    )
+
+    report(
+        "R3C-B05A - Staged database unchanged after identity conflict",
+        file_hash(staged) == staged_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B06 - Invalid pending restore.
+    # --------------------------------------------------------------
+
+    with manifest.open(
+        "r",
+        encoding="utf-8",
+    ) as manifest_file:
+
+        invalid_manifest = json.load(manifest_file)
+
+    invalid_manifest["sha256"] = "0" * 64
+
+    with manifest.open(
+        "w",
+        encoding="utf-8",
+    ) as manifest_file:
+
+        json.dump(
+            invalid_manifest,
+            manifest_file,
+            indent=4,
+        )
+
+    expect_orchestration_error(
+        "R3C-B06 - Invalid pending restore rejected",
+        attempt_restore,
+        "checksum mismatch",
+    )
+
+    # Recreate a valid pending restore.
+
+    fresh_stage()
+
+    # --------------------------------------------------------------
+    # R3C-B07 - Missing safety backup directory.
+    # --------------------------------------------------------------
+
+    missing_backup_dir = (
+        work_dir / "missing_backup_directory"
+    )
+
+    expect_orchestration_error(
+        "R3C-B07 - Missing safety backup directory rejected",
+        lambda: attempt_restore(
+            safety_directory=missing_backup_dir,
+        ),
+        "Backup directory does not exist",
+    )
+
+    report(
+        "R3C-B07A - Missing backup directory not created",
+        not missing_backup_dir.exists(),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B08 - Safety backup creation failure.
+    # --------------------------------------------------------------
+
+    backups_before = backup_inventory()
+
+    with patch.object(
+        restore_service,
+        "create_pre_restore_backup",
+        side_effect=RestoreError(
+            "Simulated safety backup creation failure."
+        ),
+    ):
+
+        expect_orchestration_error(
+            "R3C-B08 - Safety backup failure prevents replacement",
+            attempt_restore,
+            "Simulated safety backup creation failure",
+        )
+
+    report(
+        "R3C-B08A - Failed safety backup created no new files",
+        backup_inventory() == backups_before,
+    )
+
+    report(
+        "R3C-B08B - Operational database unchanged after safety failure",
+        operational_unchanged(),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B09 - Pending restore revalidation failure.
+    #
+    # The first validation succeeds.
+    # The safety backup is created.
+    # The second validation fails.
+    # Replacement must not begin.
+    # --------------------------------------------------------------
+
+    validation_calls = []
+    revalidation_safety = {}
+
+    def fail_second_validation(directory):
+
+        validation_calls.append(directory)
+
+        if len(validation_calls) == 2:
+
+            raise RestoreError(
+                "Simulated pending restore revalidation failure."
+            )
+
+        return real_validate_pending(directory)
+
+    def capture_revalidation_safety(
+        operational_db_path,
+        backup_dir,
+    ):
+
+        path = real_create_safety(
+            operational_db_path,
+            backup_dir,
+        )
+
+        revalidation_safety["path"] = path
+        revalidation_safety["hash"] = file_hash(path)
+
+        return path
+
+    with patch.object(
+        restore_service,
+        "validate_pending_restore",
+        side_effect=fail_second_validation,
+    ), patch.object(
+        restore_service,
+        "create_pre_restore_backup",
+        side_effect=capture_revalidation_safety,
+    ):
+
+        expect_orchestration_error(
+            "R3C-B09 - Pending restore revalidation failure prevents replacement",
+            attempt_restore,
+            "Simulated pending restore revalidation failure",
+        )
+
+    report(
+        "R3C-B09A - Pending restore validated twice",
+        len(validation_calls) == 2,
+    )
+
+    report(
+        "R3C-B09B - Operational database unchanged after revalidation failure",
+        operational_unchanged(),
+    )
+
+    revalidation_backup = revalidation_safety.get("path")
+
+    report(
+        "R3C-B09C - Safety backup retained after revalidation failure",
+        (
+            revalidation_backup is not None
+            and revalidation_backup.is_file()
+            and file_hash(revalidation_backup)
+                == revalidation_safety["hash"]
+            and database_content_hash(revalidation_backup)
+                == operational_content
+        ),
+    )
+
+    report(
+        "R3C-B09D - Pending restore remains valid",
+        validate_pending_restore(restore_dir) == staged,
+    )
+
+    # --------------------------------------------------------------
+    # Verify all prerequisite failures left the original
+    # operational database and selected backup unchanged.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B09E - Operational database protected during prerequisite failures",
+        operational_unchanged(),
+    )
+
+    report(
+        "R3C-B09F - Selected backup protected during prerequisite failures",
+        source_unchanged(),
+    )
+
+    # --------------------------------------------------------------
+    # Prepare for successful restoration.
+    # --------------------------------------------------------------
+
+    staged_hash = file_hash(staged)
+    staged_content = database_content_hash(staged)
+
+    manifest_hash = file_hash(manifest)
+
+    existing_backups = backup_inventory()
+
+    operation_sequence = []
+    captured_safety = {}
+    replacement_checks = {}
+
+    # --------------------------------------------------------------
+    # Capture the newly created safety backup.
+    # --------------------------------------------------------------
+
+    def capture_safety_backup(
+        operational_db_path,
+        backup_dir,
+    ):
+
+        path = real_create_safety(
+            operational_db_path,
+            backup_dir,
+        )
+
+        captured_safety["path"] = path
+        captured_safety["hash"] = file_hash(path)
+
+        operation_sequence.append("safety_backup")
+
+        return path
+
+    # --------------------------------------------------------------
+    # Verify safety protection at the point of replacement.
+    # --------------------------------------------------------------
+
+    def verify_and_replace(
+        source_path,
+        destination_path,
+    ):
+
+        operation_sequence.append("replacement")
+
+        safety_path = captured_safety.get("path")
+
+        replacement_checks["safety_exists"] = (
+            safety_path is not None
+            and safety_path.is_file()
+        )
+
+        replacement_checks["safety_matches_original"] = (
+            replacement_checks["safety_exists"]
+            and database_content_hash(safety_path)
+                == operational_content
+        )
+
+        replacement_checks["operational_unchanged"] = (
+            operational_unchanged()
+        )
+
+        replacement_checks["correct_source"] = (
+            Path(source_path) == staged
+        )
+
+        replacement_checks["correct_destination"] = (
+            Path(destination_path) == operational
+        )
+
+        real_replace(
+            source_path,
+            destination_path,
+        )
+
+    # --------------------------------------------------------------
+    # R3C-B10 - Successful orchestrated restoration.
+    # --------------------------------------------------------------
+
+    with patch.object(
+        restore_service,
+        "create_pre_restore_backup",
+        side_effect=capture_safety_backup,
+    ) as safety_mock, patch.object(
+        restore_service,
+        "_replace_database_contents",
+        side_effect=verify_and_replace,
+    ) as replacement_mock, patch.object(
+        restore_service,
+        "_rollback_database",
+    ) as rollback_mock:
+
+        safety = attempt_restore()
+
+        report(
+            "R3C-B10 - Successful orchestrated restoration",
+            (
+                isinstance(safety, Path)
+                and safety_mock.call_count == 1
+                and replacement_mock.call_count == 1
+                and rollback_mock.call_count == 0
+            ),
+        )
+
+    # --------------------------------------------------------------
+    # R3C-B11 - Safety backup precedes replacement.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B11 - Safety backup created before replacement",
+        (
+            operation_sequence == [
+                "safety_backup",
+                "replacement",
+            ]
+            and replacement_checks.get(
+                "safety_exists",
+                False,
+            )
+            and replacement_checks.get(
+                "safety_matches_original",
+                False,
+            )
+            and replacement_checks.get(
+                "operational_unchanged",
+                False,
+            )
+            and replacement_checks.get(
+                "correct_source",
+                False,
+            )
+            and replacement_checks.get(
+                "correct_destination",
+                False,
+            )
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B12 - Correct safety backup path returned.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B12 - Correct safety backup path returned",
+        (
+            safety == captured_safety.get("path")
+            and safety.is_file()
+            and safety.parent == backup_dir
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B13 - Safety backup content protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B13 - Safety backup matches original operational contents",
+        (
+            database_content_hash(safety)
+                == operational_content
+            and file_hash(safety)
+                == captured_safety["hash"]
+        ),
+    )
+
+    expect_valid(
+        "R3C-B13A - Safety backup is compatible",
+        safety,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B14 - Restored operational database contents.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B14 - Restored operational database matches selected backup",
+        (
+            source_content != operational_content
+            and database_content_hash(operational)
+                == source_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B15 - Restored database compatibility.
+    # --------------------------------------------------------------
+
+    expect_valid(
+        "R3C-B15 - Restored operational database is compatible",
+        operational,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B16 - Original selected backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B16 - Original selected backup remains unchanged",
+        source_unchanged(),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B17 - Staged database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B17 - Staged database remains unchanged",
+        (
+            file_hash(staged) == staged_hash
+            and database_content_hash(staged)
+                == staged_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B18 - Pending restore manifest protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B18 - Pending restore manifest remains unchanged",
+        file_hash(manifest) == manifest_hash,
+    )
+
+    report(
+        "R3C-B18A - Pending restore remains valid after restoration",
+        validate_pending_restore(restore_dir) == staged,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B19 - Previous safety backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B19 - Previously created safety backups remain protected",
+        (
+            len(existing_backups) >= 1
+            and all(
+                path.is_file()
+                and file_hash(path) == digest
+                for path, digest in existing_backups.items()
+            )
+        ),
+    )
+
+    final_backups = backup_inventory()
+
+    report(
+        "R3C-B19A - Exactly one new safety backup created",
+        (
+            set(final_backups) - set(existing_backups)
+                == {safety}
+            and len(final_backups)
+                == len(existing_backups) + 1
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-B20 - Original reference database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-B20 - Reference database remains protected",
+        (
+            file_hash(reference) == reference_hash
+            and database_content_hash(reference)
+                == reference_content
+        ),
+    )
+
+# ----------------------------------------------------------------------
+# R3C-6C - SQLite lock handling and timeout
+# ----------------------------------------------------------------------
+
+def run_lock_handling_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify replacement lock handling using deterministic
+    callback tests and actual SQLite database contention.
+
+    Production timeout settings are temporarily overridden
+    during the actual lock tests to reduce test duration.
+
+    All database replacement operations use disposable
+    database copies.
+    """
+
+    print()
+    print("=" * 70)
+    print("R3C-6C - SQLite lock handling and timeout")
+    print("=" * 70)
+
+    # --------------------------------------------------------------
+    # Preserve production configuration.
+    # --------------------------------------------------------------
+
+    original_settings = (
+        restore_service._REPLACEMENT_BUSY_TIMEOUT,
+        restore_service._REPLACEMENT_LOCK_TIMEOUT,
+        restore_service._REPLACEMENT_RETRY_INTERVAL,
+        restore_service._REPLACEMENT_PAGES_PER_STEP,
+    )
+
+    lock_timeout = restore_service._REPLACEMENT_LOCK_TIMEOUT
+
+    sqlite_busy = restore_service._SQLITE_BUSY
+    sqlite_locked = restore_service._SQLITE_LOCKED
+
+    # SQLite result codes for Python 3.10 compatibility.
+
+    sqlite_ok = 0
+    sqlite_done = 101
+
+    create_callback = (
+        restore_service._create_replacement_progress_callback
+    )
+
+    # --------------------------------------------------------------
+    # Internal callback test helper.
+    # --------------------------------------------------------------
+
+    def expect_callback_result(
+        description,
+        events,
+        expect_timeout=False,
+    ):
+        """
+        Execute a sequence of simulated SQLite progress
+        events using a controlled monotonic clock.
+
+        Each event contains:
+            (SQLite status, simulated time)
+        """
+
+        callback = create_callback()
+
+        completed_events = 0
+
+        try:
+
+            for status, simulated_time in events:
+
+                with patch.object(
+                    restore_service.time,
+                    "monotonic",
+                    return_value=simulated_time,
+                ):
+
+                    callback(status, 10, 20)
+
+                completed_events += 1
+
+        except RestoreError as exc:
+
+            success = (
+                expect_timeout
+                and "timed out" in str(exc).lower()
+                and completed_events == len(events) - 1
+            )
+
+            report(description, success)
+
+            print(f"    {exc}")
+
+        except Exception as exc:
+
+            report(description, False)
+
+            print(
+                "    Unexpected exception:",
+                type(exc).__name__,
+                str(exc),
+            )
+
+        else:
+
+            report(
+                description,
+                not expect_timeout,
+            )
+
+            if expect_timeout:
+
+                print(
+                    "    Expected timeout did not occur."
+                )
+
+    # ==============================================================
+    # GROUP 1 - Deterministic callback testing
+    # ==============================================================
+
+    # --------------------------------------------------------------
+    # R3C-C01 - Successful SQLite progress.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C01 - Successful SQLite progress accepted",
+        [
+            (sqlite_ok, 100.0),
+            (sqlite_ok, 200.0),
+            (sqlite_done, 300.0),
+        ],
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C02 - Initial SQLITE_BUSY.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C02 - Initial SQLITE_BUSY starts lock timer",
+        [
+            (sqlite_busy, 100.0),
+        ],
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C03 - Initial SQLITE_LOCKED.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C03 - Initial SQLITE_LOCKED starts lock timer",
+        [
+            (sqlite_locked, 100.0),
+        ],
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C04 - Lock contention below timeout.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C04 - Lock contention below timeout accepted",
+        [
+            (sqlite_busy, 100.0),
+            (
+                sqlite_busy,
+                100.0 + lock_timeout / 2,
+            ),
+            (
+                sqlite_busy,
+                100.0 + lock_timeout - 0.25,
+            ),
+        ],
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C05 - Lock contention at timeout.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C05 - Lock contention at timeout rejected",
+        [
+            (sqlite_busy, 100.0),
+            (
+                sqlite_busy,
+                100.0 + lock_timeout,
+            ),
+        ],
+        expect_timeout=True,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C06 - Lock contention beyond timeout.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C06 - Lock contention beyond timeout rejected",
+        [
+            (sqlite_locked, 100.0),
+            (
+                sqlite_locked,
+                100.0 + lock_timeout + 5.0,
+            ),
+        ],
+        expect_timeout=True,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C07 - Successful progress resets the lock timer.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C07 - Successful progress resets lock timer",
+        [
+            (sqlite_busy, 100.0),
+            (
+                sqlite_busy,
+                100.0 + lock_timeout - 0.25,
+            ),
+            (
+                sqlite_ok,
+                100.0 + lock_timeout,
+            ),
+            (
+                sqlite_busy,
+                100.0 + lock_timeout + 1.0,
+            ),
+            (
+                sqlite_busy,
+                100.0 + 2 * lock_timeout + 0.75,
+            ),
+            (
+                sqlite_busy,
+                100.0 + 2 * lock_timeout + 1.0,
+            ),
+        ],
+        expect_timeout=True,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C08 - Alternating BUSY and LOCKED.
+    # --------------------------------------------------------------
+
+    expect_callback_result(
+        "R3C-C08 - Alternating BUSY and LOCKED maintains timer",
+        [
+            (sqlite_busy, 100.0),
+            (
+                sqlite_locked,
+                100.0 + lock_timeout / 2,
+            ),
+            (
+                sqlite_busy,
+                100.0 + lock_timeout,
+            ),
+        ],
+        expect_timeout=True,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C09 - Independent callback timers.
+    # --------------------------------------------------------------
+
+    callback_one = create_callback()
+    callback_two = create_callback()
+
+    try:
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=100.0,
+        ):
+
+            callback_one(sqlite_busy, 10, 20)
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=100.0 + lock_timeout,
+        ):
+
+            callback_two(sqlite_busy, 10, 20)
+
+        callback_one_timed_out = False
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=100.0 + lock_timeout,
+        ):
+
+            try:
+
+                callback_one(sqlite_busy, 10, 20)
+
+            except RestoreError as exc:
+
+                callback_one_timed_out = (
+                    "timed out" in str(exc).lower()
+                )
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=100.0 + lock_timeout + 0.25,
+        ):
+
+            callback_two(sqlite_busy, 10, 20)
+
+        report(
+            "R3C-C09 - Independent callbacks maintain independent timers",
+            callback_one_timed_out,
+        )
+
+    except Exception as exc:
+
+        report(
+            "R3C-C09 - Independent callbacks maintain independent timers",
+            False,
+        )
+
+        print(f"    {exc}")
+
+    # --------------------------------------------------------------
+    # R3C-C10 - New callback after an earlier timeout.
+    # --------------------------------------------------------------
+
+    old_callback = create_callback()
+    old_callback_timed_out = False
+
+    try:
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=100.0,
+        ):
+
+            old_callback(sqlite_busy, 10, 20)
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=100.0 + lock_timeout,
+        ):
+
+            try:
+
+                old_callback(sqlite_busy, 10, 20)
+
+            except RestoreError as exc:
+
+                old_callback_timed_out = (
+                    "timed out" in str(exc).lower()
+                )
+
+        new_callback = create_callback()
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=1000.0,
+        ):
+
+            new_callback(sqlite_busy, 10, 20)
+
+        with patch.object(
+            restore_service.time,
+            "monotonic",
+            return_value=1000.0 + lock_timeout / 2,
+        ):
+
+            new_callback(sqlite_busy, 10, 20)
+
+        report(
+            "R3C-C10 - New callback starts with a fresh timer",
+            old_callback_timed_out,
+        )
+
+    except Exception as exc:
+
+        report(
+            "R3C-C10 - New callback starts with a fresh timer",
+            False,
+        )
+
+        print(f"    {exc}")
+
+    # ==============================================================
+    # GROUP 2 - Actual SQLite lock testing
+    # ==============================================================
+
+    print()
+    print("Actual SQLite database lock testing")
+    print("-" * 70)
+
+    work_dir = test_dir / "lock_handling_tests"
+    work_dir.mkdir()
+
+    reference_hash = file_hash(reference)
+    reference_content = database_content_hash(reference)
+
+    source = make_test_copy(
+        reference,
+        work_dir,
+        "lock_source.db",
+    )
+
+    destination = make_test_copy(
+        reference,
+        work_dir,
+        "lock_destination.db",
+    )
+
+    modify_database(
+        source,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C LOCK SOURCE TEST', NULL);
+        """,
+    )
+
+    modify_database(
+        destination,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C LOCK DESTINATION TEST', NULL);
+        """,
+    )
+
+    source_hash = file_hash(source)
+    source_content = database_content_hash(source)
+
+    destination_content = database_content_hash(destination)
+
+    original_destination = (
+        work_dir / "original_destination.db"
+    )
+
+    backup_database(
+        destination,
+        original_destination,
+    )
+
+    original_destination_hash = file_hash(
+        original_destination
+    )
+
+    replace_database = (
+        restore_service._replace_database_contents
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C11 - Normal replacement without contention.
+    # --------------------------------------------------------------
+
+    replace_database(
+        source,
+        destination,
+    )
+
+    report(
+        "R3C-C11 - Normal replacement succeeds without contention",
+        (
+            source_content != destination_content
+            and database_content_hash(destination)
+                == source_content
+        ),
+    )
+
+    # Restore the original destination contents before
+    # introducing actual SQLite lock contention.
+
+    replace_database(
+        original_destination,
+        destination,
+    )
+
+    destination_hash = file_hash(destination)
+
+    # --------------------------------------------------------------
+    # Reduced timeout settings for automated testing.
+    #
+    # Production settings are not permanently modified.
+    # --------------------------------------------------------------
+
+    test_busy_timeout = 0.1
+    test_lock_timeout = 1.0
+    test_retry_interval = 0.05
+
+    # Allow scheduling and SQLite internal waiting overhead.
+    # This is not intended as a strict performance benchmark.
+
+    maximum_elapsed = 5.0
+
+    replacement_error = None
+    unexpected_error = None
+    elapsed = None
+
+    lock_acquired = False
+    sidecars_absent = False
+
+    observed_statuses = []
+
+    # --------------------------------------------------------------
+    # Wrap the real callback to record actual SQLite
+    # result codes while preserving timeout behavior.
+    # --------------------------------------------------------------
+
+    def capture_progress_callback():
+
+        real_callback = create_callback()
+
+        def progress(status, remaining, total):
+
+            observed_statuses.append(status)
+
+            real_callback(
+                status,
+                remaining,
+                total,
+            )
+
+        return progress
+
+    # --------------------------------------------------------------
+    # R3C-C12 through C15 - Actual SQLite lock contention.
+    #
+    # BEGIN IMMEDIATE obtains a write reservation without
+    # modifying database contents.
+    #
+    # This should allow the replacement prerequisites to
+    # succeed while preventing the Backup API from writing
+    # to the destination.
+    # --------------------------------------------------------------
+
+    with closing(
+        sqlite3.connect(destination)
+    ) as lock_conn:
+
+        journal_mode = lock_conn.execute(
+            "PRAGMA journal_mode = DELETE;"
+        ).fetchone()[0]
+
+        if journal_mode.lower() != "delete":
+
+            raise RuntimeError(
+                "Unable to establish DELETE journal mode "
+                "for SQLite lock testing."
+            )
+
+        # Recalculate the fingerprint after establishing
+        # the required journal mode.
+
+        destination_hash = file_hash(destination)
+
+        lock_conn.execute("BEGIN IMMEDIATE;")
+
+        lock_acquired = lock_conn.in_transaction
+
+        try:
+
+            sidecars_absent = all(
+                not destination.with_name(
+                    destination.name + suffix
+                ).exists()
+                for suffix in (
+                    "-journal",
+                    "-wal",
+                    "-shm",
+                )
+            )
+
+            with patch.object(
+                restore_service,
+                "_REPLACEMENT_BUSY_TIMEOUT",
+                test_busy_timeout,
+            ), patch.object(
+                restore_service,
+                "_REPLACEMENT_LOCK_TIMEOUT",
+                test_lock_timeout,
+            ), patch.object(
+                restore_service,
+                "_REPLACEMENT_RETRY_INTERVAL",
+                test_retry_interval,
+            ), patch.object(
+                restore_service,
+                "_create_replacement_progress_callback",
+                side_effect=capture_progress_callback,
+            ):
+
+                started_at = time.monotonic()
+
+                try:
+
+                    replace_database(
+                        source,
+                        destination,
+                    )
+
+                except DatabaseReplacementError as exc:
+
+                    replacement_error = exc
+
+                except Exception as exc:
+
+                    unexpected_error = exc
+
+                finally:
+
+                    elapsed = (
+                        time.monotonic() - started_at
+                    )
+
+        finally:
+
+            # Always release the SQLite lock, including
+            # when a test fails.
+
+            lock_conn.rollback()
+
+    # --------------------------------------------------------------
+    # Evaluate the actual lock test results.
+    # --------------------------------------------------------------
+
+    contention_observed = any(
+        status in (
+            sqlite_busy,
+            sqlite_locked,
+        )
+        for status in observed_statuses
+    )
+
+    print(
+        "    SQLite lock acquired:",
+        lock_acquired,
+    )
+
+    print(
+        "    Destination sidecars absent:",
+        sidecars_absent,
+    )
+
+    print(
+        "    SQLite progress status codes:",
+        observed_statuses,
+    )
+
+    if elapsed is not None:
+
+        print(
+            f"    Replacement elapsed time: "
+            f"{elapsed:.3f} seconds"
+        )
+
+    if replacement_error is not None:
+
+        print(f"    {replacement_error}")
+
+        print(
+            "    Replacement started:",
+            replacement_error.replacement_started,
+        )
+
+    if unexpected_error is not None:
+
+        print(
+            "    Unexpected exception:",
+            type(unexpected_error).__name__,
+            str(unexpected_error),
+        )
+
+    # --------------------------------------------------------------
+    # R3C-C12 - Actual destination contention observed.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C12 - Actual destination database lock encountered",
+        (
+            lock_acquired
+            and sidecars_absent
+            and contention_observed
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C13 - Replacement terminates within timeout.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C13 - Replacement terminates within reasonable time",
+        (
+            replacement_error is not None
+            and elapsed is not None
+            and test_lock_timeout <= elapsed
+            and elapsed <= maximum_elapsed
+            and "timed out"
+                in str(replacement_error).lower()
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C14 - Correct replacement exception.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C14 - Correct replacement exception raised",
+        (
+            type(replacement_error)
+                is DatabaseReplacementError
+            and isinstance(
+                replacement_error.__cause__,
+                RestoreError,
+            )
+            and "timed out"
+                in str(replacement_error).lower()
+            and unexpected_error is None
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C15 - Replacement-started status.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C15 - Replacement-started status correctly reported",
+        (
+            replacement_error is not None
+            and replacement_error.replacement_started
+                is True
+            and contention_observed
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C16 - Destination database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C16 - Locked destination database remains unchanged",
+        (
+            file_hash(destination) == destination_hash
+            and database_content_hash(destination)
+                == destination_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C17 - Replacement source protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C17 - Replacement source remains unchanged",
+        (
+            file_hash(source) == source_hash
+            and database_content_hash(source)
+                == source_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C18 - Successful replacement after lock release.
+    # --------------------------------------------------------------
+
+    replace_database(
+        source,
+        destination,
+    )
+
+    report(
+        "R3C-C18 - Replacement succeeds after lock release",
+        database_content_hash(destination)
+            == source_content,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C19 - Replacement database compatibility.
+    # --------------------------------------------------------------
+
+    expect_valid(
+        "R3C-C19 - Replacement result is compatible",
+        destination,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C20 - Reference database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C20 - Reference database remains protected",
+        (
+            file_hash(reference) == reference_hash
+            and database_content_hash(reference)
+                == reference_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C21 - Original destination backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-C21 - Original destination backup remains protected",
+        (
+            file_hash(original_destination)
+                == original_destination_hash
+            and database_content_hash(original_destination)
+                == destination_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-C22 - Production timeout configuration restored.
+    # --------------------------------------------------------------
+
+    final_settings = (
+        restore_service._REPLACEMENT_BUSY_TIMEOUT,
+        restore_service._REPLACEMENT_LOCK_TIMEOUT,
+        restore_service._REPLACEMENT_RETRY_INTERVAL,
+        restore_service._REPLACEMENT_PAGES_PER_STEP,
+    )
+
+    report(
+        "R3C-C22 - Production timeout configuration unchanged",
+        final_settings == original_settings,
+    )
+
+# ----------------------------------------------------------------------
+# R3C-6D - Automatic rollback and successful recovery
+# ----------------------------------------------------------------------
+
+def run_successful_recovery_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify automatic rollback and successful recovery when
+    restoration of an existing operational database fails.
+
+    Failure conditions are simulated, but safety backup
+    creation, database replacement, rollback, and database
+    validation use the actual production implementations.
+
+    All destructive operations use disposable databases.
+    """
+
+    print()
+    print("=" * 70)
+    print("R3C-6D - Automatic rollback and successful recovery")
+    print("=" * 70)
+
+    work_dir = test_dir / "successful_recovery_tests"
+    work_dir.mkdir()
+
+    backup_dir = work_dir / "backup"
+    restore_dir = work_dir / "restore"
+
+    backup_dir.mkdir()
+    restore_dir.mkdir()
+
+    # --------------------------------------------------------------
+    # Prepare independent test databases.
+    # --------------------------------------------------------------
+
+    reference_hash = file_hash(reference)
+    reference_content = database_content_hash(reference)
+
+    source = make_test_copy(
+        reference,
+        work_dir,
+        "selected_backup.db",
+    )
+
+    operational = make_test_copy(
+        reference,
+        work_dir,
+        "operational.db",
+    )
+
+    modify_database(
+        source,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C RECOVERY SOURCE TEST', NULL);
+        """,
+    )
+
+    modify_database(
+        operational,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C RECOVERY OPERATIONAL TEST', NULL);
+        """,
+    )
+
+    source_hash = file_hash(source)
+    source_content = database_content_hash(source)
+
+    operational_content = database_content_hash(operational)
+
+    original_operational = (
+        work_dir / "original_operational.db"
+    )
+
+    backup_database(
+        operational,
+        original_operational,
+    )
+
+    original_operational_hash = file_hash(
+        original_operational
+    )
+
+    staged = restore_dir / "pending_restore.db"
+    manifest = restore_dir / "pending_restore.json"
+
+    # Preserve references to the real production functions.
+
+    real_replace = restore_service._replace_database_contents
+    real_rollback = restore_service._rollback_database
+
+    real_validate = (
+        restore_service.validate_restore_compatibility
+    )
+
+    real_create_safety = (
+        restore_service.create_pre_restore_backup
+    )
+
+    # --------------------------------------------------------------
+    # Internal test helpers.
+    # --------------------------------------------------------------
+
+    def attempt_restore():
+
+        return restore_existing_database(
+            operational_db_path=operational,
+            restore_dir=restore_dir,
+            backup_dir=backup_dir,
+        )
+
+    def backup_inventory():
+
+        return {
+            path: file_hash(path)
+            for path in backup_dir.glob(
+                "OutpostX-PreRestore-*.db"
+            )
+        }
+
+    def reset_test():
+
+        cancel_pending_restore(restore_dir)
+
+        real_replace(
+            original_operational,
+            operational,
+        )
+
+        stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+    def original_contents_recovered():
+
+        return (
+            database_content_hash(operational)
+                == operational_content
+            and database_content_hash(operational)
+                != source_content
+        )
+
+    def capture_staging():
+
+        return {
+            "database_hash": file_hash(staged),
+            "database_content": database_content_hash(staged),
+            "manifest_hash": file_hash(manifest),
+        }
+
+    def staging_database_unchanged(snapshot):
+
+        return (
+            staged.is_file()
+            and file_hash(staged)
+                == snapshot["database_hash"]
+            and database_content_hash(staged)
+                == snapshot["database_content"]
+        )
+
+    def staging_manifest_unchanged(snapshot):
+
+        return (
+            manifest.is_file()
+            and file_hash(manifest)
+                == snapshot["manifest_hash"]
+        )
+
+    # --------------------------------------------------------------
+    # Accumulate recovery observations across all scenarios.
+    # --------------------------------------------------------------
+
+    recovery_results = []
+
+    # --------------------------------------------------------------
+    # R3C-D01 - Normal restoration does not invoke rollback.
+    # --------------------------------------------------------------
+
+    reset_test()
+
+    with patch.object(
+        restore_service,
+        "_rollback_database",
+        wraps=real_rollback,
+    ) as rollback_mock:
+
+        safety = attempt_restore()
+
+        report(
+            "R3C-D01 - Normal restoration does not invoke rollback",
+            (
+                rollback_mock.call_count == 0
+                and safety.is_file()
+                and database_content_hash(safety)
+                    == operational_content
+                and database_content_hash(operational)
+                    == source_content
+            ),
+        )
+
+    # --------------------------------------------------------------
+    # R3C-D02 - Replacement prerequisite failure.
+    #
+    # The replacement function reports that replacement
+    # has not started. Automatic rollback is not required.
+    # --------------------------------------------------------------
+
+    reset_test()
+
+    operational_hash = file_hash(operational)
+
+    prerequisite_error = DatabaseReplacementError(
+        "Simulated replacement prerequisite failure.",
+        replacement_started=False,
+    )
+
+    caught_error = None
+
+    with patch.object(
+        restore_service,
+        "_replace_database_contents",
+        side_effect=prerequisite_error,
+    ) as replacement_mock, patch.object(
+        restore_service,
+        "_rollback_database",
+        wraps=real_rollback,
+    ) as rollback_mock:
+
+        try:
+
+            attempt_restore()
+
+        except RestoreError as exc:
+
+            caught_error = exc
+
+            print(f"    {exc}")
+
+        report(
+            "R3C-D02 - Replacement prerequisite failure does not invoke rollback",
+            (
+                type(caught_error) is RestoreError
+                and caught_error.__cause__
+                    is prerequisite_error
+                and replacement_mock.call_count == 1
+                and rollback_mock.call_count == 0
+                and file_hash(operational)
+                    == operational_hash
+                and original_contents_recovered()
+            ),
+        )
+
+    # --------------------------------------------------------------
+    # Shared recovery scenario helper.
+    #
+    # Execute a restoration with an injected failure while
+    # allowing the real rollback implementation to recover
+    # the original operational database.
+    # --------------------------------------------------------------
+
+    def run_recovery_scenario(
+        scenario_name,
+        failure_mode,
+    ):
+
+        print()
+        print(f"Recovery scenario: {scenario_name}")
+        print("-" * 70)
+
+        reset_test()
+
+        staging_snapshot = capture_staging()
+
+        previous_backups = backup_inventory()
+
+        captured_safety = {}
+        observations = {}
+
+        if failure_mode == "before_change":
+
+            injected_error = DatabaseReplacementError(
+                "Simulated failure before database modification.",
+                replacement_started=True,
+            )
+
+        elif failure_mode == "after_change":
+
+            injected_error = DatabaseReplacementError(
+                "Simulated failure after database replacement.",
+                replacement_started=True,
+            )
+
+        elif failure_mode == "validation":
+
+            injected_error = RestoreError(
+                "Simulated post-replacement validation failure."
+            )
+
+        else:
+
+            raise ValueError(
+                f"Unknown recovery failure mode: {failure_mode}"
+            )
+
+        # ----------------------------------------------------------
+        # Capture the real safety backup and its fingerprint.
+        # ----------------------------------------------------------
+
+        def capture_safety_backup(
+            operational_db_path,
+            backup_dir,
+        ):
+
+            path = real_create_safety(
+                operational_db_path,
+                backup_dir,
+            )
+
+            captured_safety["path"] = path
+            captured_safety["hash"] = file_hash(path)
+
+            return path
+
+        # ----------------------------------------------------------
+        # Inject a failure only during the requested restore.
+        #
+        # Replacement during rollback must remain functional.
+        # ----------------------------------------------------------
+
+        def replacement_with_failure(
+            source_path,
+            destination_path,
+        ):
+
+            if Path(source_path) != staged:
+
+                return real_replace(
+                    source_path,
+                    destination_path,
+                )
+
+            observations["restore_replacement_called"] = True
+
+            if failure_mode == "before_change":
+
+                observations["original_before_failure"] = (
+                    original_contents_recovered()
+                )
+
+                raise injected_error
+
+            real_replace(
+                source_path,
+                destination_path,
+            )
+
+            observations["replacement_completed"] = (
+                database_content_hash(operational)
+                    == source_content
+            )
+
+            if failure_mode == "after_change":
+
+                raise injected_error
+
+        # ----------------------------------------------------------
+        # Inject a validation failure only when the operational
+        # database contains the selected backup contents.
+        #
+        # Validation of the original database, safety backup,
+        # staged database, and recovered database remains real.
+        # ----------------------------------------------------------
+
+        def validation_with_failure(db_path):
+
+            if (
+                failure_mode == "validation"
+                and Path(db_path) == operational
+                and database_content_hash(operational)
+                    == source_content
+            ):
+
+                observations["validation_failure_injected"] = True
+
+                raise injected_error
+
+            return real_validate(db_path)
+
+        # ----------------------------------------------------------
+        # Observe the actual rollback operation.
+        # ----------------------------------------------------------
+
+        def capture_rollback(
+            operational_db_path,
+            safety_backup_path,
+        ):
+
+            observations["rollback_destination"] = Path(
+                operational_db_path
+            )
+
+            observations["rollback_source"] = Path(
+                safety_backup_path
+            )
+
+            observations["contents_before_rollback"] = (
+                database_content_hash(operational)
+            )
+
+            real_rollback(
+                operational_db_path,
+                safety_backup_path,
+            )
+
+            observations["rollback_completed"] = True
+
+        # ----------------------------------------------------------
+        # Execute the scenario.
+        # ----------------------------------------------------------
+
+        caught_error = None
+        unexpected_error = None
+
+        with patch.object(
+            restore_service,
+            "create_pre_restore_backup",
+            side_effect=capture_safety_backup,
+        ) as safety_mock, patch.object(
+            restore_service,
+            "_replace_database_contents",
+            side_effect=replacement_with_failure,
+        ) as replacement_mock, patch.object(
+            restore_service,
+            "validate_restore_compatibility",
+            side_effect=validation_with_failure,
+        ), patch.object(
+            restore_service,
+            "_rollback_database",
+            side_effect=capture_rollback,
+        ) as rollback_mock:
+
+            try:
+
+                attempt_restore()
+
+            except RestoreError as exc:
+
+                caught_error = exc
+
+                print(f"    {exc}")
+
+                print(
+                    "    Exception type:",
+                    type(exc).__name__,
+                )
+
+            except Exception as exc:
+
+                unexpected_error = exc
+
+                print(
+                    "    Unexpected exception:",
+                    type(exc).__name__,
+                    str(exc),
+                )
+
+            safety_calls = safety_mock.call_count
+            replacement_calls = replacement_mock.call_count
+            rollback_calls = rollback_mock.call_count
+
+        print(
+            "    Safety backup calls:",
+            safety_calls,
+        )
+
+        print(
+            "    Replacement calls:",
+            replacement_calls,
+        )
+
+        print(
+            "    Rollback calls:",
+            rollback_calls,
+        )
+
+        # ----------------------------------------------------------
+        # Evaluate the recovery outside the mock contexts.
+        # ----------------------------------------------------------
+
+        safety_path = captured_safety.get("path")
+
+        final_backups = backup_inventory()
+
+        safety_protected = (
+            safety_path is not None
+            and safety_path.is_file()
+            and file_hash(safety_path)
+                == captured_safety["hash"]
+            and database_content_hash(safety_path)
+                == operational_content
+        )
+
+        previous_backups_protected = all(
+            path.is_file()
+            and file_hash(path) == digest
+            for path, digest in previous_backups.items()
+        )
+
+        exactly_one_new_backup = (
+            safety_path is not None
+            and set(final_backups) - set(previous_backups)
+                == {safety_path}
+            and len(final_backups)
+                == len(previous_backups) + 1
+        )
+
+        operational_valid = False
+        safety_valid = False
+        pending_valid = False
+
+        try:
+
+            real_validate(operational)
+
+            operational_valid = True
+
+        except RestoreError as exc:
+
+            print(
+                "    Recovered database validation failed:",
+                exc,
+            )
+
+        if safety_path is not None:
+
+            try:
+
+                real_validate(safety_path)
+
+                safety_valid = True
+
+            except RestoreError as exc:
+
+                print(
+                    "    Safety backup validation failed:",
+                    exc,
+                )
+
+        try:
+
+            pending_valid = (
+                validate_pending_restore(restore_dir)
+                    == staged
+            )
+
+        except RestoreError as exc:
+
+            print(
+                "    Pending restore validation failed:",
+                exc,
+            )
+
+        result = {
+            "scenario": scenario_name,
+            "error": caught_error,
+            "unexpected_error": unexpected_error,
+            "injected_error": injected_error,
+            "safety_path": safety_path,
+            "safety_calls": safety_calls,
+            "replacement_calls": replacement_calls,
+            "rollback_calls": rollback_calls,
+            "observations": observations,
+            "original_recovered": original_contents_recovered(),
+            "operational_valid": operational_valid,
+            "safety_valid": safety_valid,
+            "safety_protected": safety_protected,
+            "previous_backups_protected":
+                previous_backups_protected,
+            "exactly_one_new_backup":
+                exactly_one_new_backup,
+            "source_protected": (
+                file_hash(source) == source_hash
+                and database_content_hash(source)
+                    == source_content
+            ),
+            "staged_protected":
+                staging_database_unchanged(staging_snapshot),
+            "manifest_protected":
+                staging_manifest_unchanged(staging_snapshot),
+            "pending_valid": pending_valid,
+        }
+
+        recovery_results.append(result)
+
+        return result
+
+    # ==============================================================
+    # SCENARIO 1 - Failure before actual modification.
+    #
+    # Replacement reports that modification may have occurred.
+    # Rollback must therefore be attempted as a precaution.
+    # ==============================================================
+
+    before = run_recovery_scenario(
+        "Failure before actual database modification",
+        "before_change",
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D03 - Automatic rollback invoked.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D03 - Possible modification failure invokes rollback",
+        (
+            before["observations"].get(
+                "original_before_failure",
+                False,
+            )
+            and before["rollback_calls"] == 1
+            and before["observations"].get(
+                "rollback_completed",
+                False,
+            )
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D04 - Successful recovery exception.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D04 - Successful rollback raises RestoreRecoveredError",
+        (
+            type(before["error"]) is RestoreRecoveredError
+            and before["unexpected_error"] is None
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D05 - Original database contents recovered.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D05 - Original operational contents recovered",
+        before["original_recovered"],
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D06 - Recovered database compatibility.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D06 - Recovered database is compatible",
+        before["operational_valid"],
+    )
+
+    # ==============================================================
+    # SCENARIO 2 - Failure after actual database replacement.
+    # ==============================================================
+
+    after = run_recovery_scenario(
+        "Failure after actual database replacement",
+        "after_change",
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D07 - Actual replacement followed by rollback.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D07 - Failure after actual replacement invokes rollback",
+        (
+            after["observations"].get(
+                "replacement_completed",
+                False,
+            )
+            and after["rollback_calls"] == 1
+            and after["observations"].get(
+                "rollback_completed",
+                False,
+            )
+            and type(after["error"])
+                is RestoreRecoveredError
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D08 - Replacement contents removed.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D08 - Replacement contents removed by rollback",
+        (
+            after["observations"].get(
+                "contents_before_rollback"
+            ) == source_content
+            and after["original_recovered"]
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D09 - Original contents fully recovered.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D09 - Original operational contents fully recovered",
+        (
+            after["original_recovered"]
+            and after["operational_valid"]
+        ),
+    )
+
+    # ==============================================================
+    # SCENARIO 3 - Failure during post-replacement validation.
+    # ==============================================================
+
+    validation = run_recovery_scenario(
+        "Failure during post-replacement validation",
+        "validation",
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D10 - Validation failure invokes rollback.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D10 - Post-replacement validation failure invokes rollback",
+        (
+            validation["observations"].get(
+                "replacement_completed",
+                False,
+            )
+            and validation["observations"].get(
+                "validation_failure_injected",
+                False,
+            )
+            and validation["rollback_calls"] == 1
+            and validation["observations"].get(
+                "rollback_completed",
+                False,
+            )
+            and type(validation["error"])
+                is RestoreRecoveredError
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D11 - Recovery after validation failure.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D11 - Original contents recovered after validation failure",
+        (
+            validation["original_recovered"]
+            and validation["operational_valid"]
+        ),
+    )
+
+    # ==============================================================
+    # GROUP 4 - Recovery and file protection across all scenarios.
+    # ==============================================================
+
+    print()
+    print("Combined recovery and file protection checks")
+    print("-" * 70)
+
+    # --------------------------------------------------------------
+    # R3C-D12 - Correct safety backup used for rollback.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D12 - Correct safety backup used for rollback",
+        all(
+            result["safety_path"] is not None
+            and result["observations"].get(
+                "rollback_source"
+            ) == result["safety_path"]
+            and result["observations"].get(
+                "rollback_destination"
+            ) == operational
+            and result["safety_protected"]
+            and result["safety_valid"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D13 - Rollback invoked exactly once.
+    #
+    # Two replacement calls are expected:
+    #   1. Requested restoration.
+    #   2. Recovery from the safety backup.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D13 - Rollback invoked exactly once per recovery",
+        all(
+            result["rollback_calls"] == 1
+            and result["replacement_calls"] == 2
+            and result["safety_calls"] == 1
+            and result["unexpected_error"] is None
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D14 - Recovery exception identifies safety backup.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D14 - Recovery exception identifies safety backup",
+        all(
+            type(result["error"]) is RestoreRecoveredError
+            and result["error"].safety_backup_path
+                == result["safety_path"]
+            and result["safety_path"].is_file()
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D15 - Original error preserved.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D15 - Recovery exception preserves original error",
+        all(
+            type(result["error"]) is RestoreRecoveredError
+            and result["error"].restore_error
+                is result["injected_error"]
+            and result["error"].__cause__
+                is result["injected_error"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D16 - Selected backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D16 - Selected backup remains protected",
+        (
+            all(
+                result["source_protected"]
+                for result in recovery_results
+            )
+            and file_hash(source) == source_hash
+            and database_content_hash(source)
+                == source_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D17 - Safety backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D17 - Pre-restore safety backups remain protected",
+        all(
+            result["safety_protected"]
+            and result["safety_valid"]
+            and result["previous_backups_protected"]
+            and result["exactly_one_new_backup"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D18 - Staged database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D18 - Staged database remains protected",
+        all(
+            result["staged_protected"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D19 - Pending restore manifest protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D19 - Pending restore manifest remains protected",
+        all(
+            result["manifest_protected"]
+            and result["pending_valid"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D20 - Reference database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D20 - Reference database remains protected",
+        (
+            file_hash(reference) == reference_hash
+            and database_content_hash(reference)
+                == reference_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D21 - Original operational reference protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D21 - Original operational backup remains protected",
+        (
+            file_hash(original_operational)
+                == original_operational_hash
+            and database_content_hash(original_operational)
+                == operational_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D22 - Final recovered database compatibility.
+    # --------------------------------------------------------------
+
+    expect_valid(
+        "R3C-D22 - Final recovered operational database is compatible",
+        operational,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-D23 - All recovery scenarios completed successfully.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-D23 - All recovery scenarios recovered original contents",
+        (
+            len(recovery_results) == 3
+            and all(
+                type(result["error"]) is RestoreRecoveredError
+                and result["original_recovered"]
+                and result["operational_valid"]
+                and result["observations"].get(
+                    "rollback_completed",
+                    False,
+                )
+                for result in recovery_results
+            )
+        ),
+    )
+
+
+# ----------------------------------------------------------------------
+# R3C-6E - Unsuccessful recovery and critical failure handling
+# ----------------------------------------------------------------------
+
+def run_failed_recovery_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify critical failure handling when both restoration
+    and automatic recovery fail.
+
+    Verify that unsuccessful recovery is correctly reported,
+    original exceptions are preserved, and available recovery
+    resources remain protected.
+
+    All destructive operations use disposable databases.
+    """
+
+    print()
+    print("=" * 70)
+    print("R3C-6E - Unsuccessful recovery and critical failure handling")
+    print("=" * 70)
+
+    work_dir = test_dir / "failed_recovery_tests"
+    work_dir.mkdir()
+
+    backup_dir = work_dir / "backup"
+    restore_dir = work_dir / "restore"
+
+    backup_dir.mkdir()
+    restore_dir.mkdir()
+
+    # --------------------------------------------------------------
+    # Prepare independent test databases.
+    # --------------------------------------------------------------
+
+    reference_hash = file_hash(reference)
+    reference_content = database_content_hash(reference)
+
+    source = make_test_copy(
+        reference,
+        work_dir,
+        "selected_backup.db",
+    )
+
+    operational = make_test_copy(
+        reference,
+        work_dir,
+        "operational.db",
+    )
+
+    modify_database(
+        source,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C FAILED RECOVERY SOURCE TEST', NULL);
+        """,
+    )
+
+    modify_database(
+        operational,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C FAILED RECOVERY OPERATIONAL TEST', NULL);
+        """,
+    )
+
+    source_hash = file_hash(source)
+    source_content = database_content_hash(source)
+
+    operational_content = database_content_hash(operational)
+
+    original_operational = (
+        work_dir / "original_operational.db"
+    )
+
+    backup_database(
+        operational,
+        original_operational,
+    )
+
+    original_operational_hash = file_hash(
+        original_operational
+    )
+
+    staged = restore_dir / "pending_restore.db"
+    manifest = restore_dir / "pending_restore.json"
+
+    # --------------------------------------------------------------
+    # Prepare unavailable and unacceptable recovery sources.
+    #
+    # These are separate test fixtures. We do not damage or
+    # remove the actual verified pre-restore safety backups.
+    # --------------------------------------------------------------
+
+    missing_safety = (
+        work_dir / "missing_safety_backup.db"
+    )
+
+    invalid_safety = (
+        work_dir / "invalid_safety_backup.db"
+    )
+
+    invalid_safety.write_bytes(
+        b"This is not a SQLite database."
+    )
+
+    invalid_safety_hash = file_hash(invalid_safety)
+
+    incompatible_safety = make_test_copy(
+        reference,
+        work_dir,
+        "incompatible_safety_backup.db",
+    )
+
+    modify_database(
+        incompatible_safety,
+        "DROP TABLE interface_profiles;",
+    )
+
+    incompatible_safety_hash = file_hash(
+        incompatible_safety
+    )
+
+    # --------------------------------------------------------------
+    # Preserve references to production functions.
+    # --------------------------------------------------------------
+
+    real_replace = restore_service._replace_database_contents
+    real_rollback = restore_service._rollback_database
+
+    real_validate = (
+        restore_service.validate_restore_compatibility
+    )
+
+    real_create_safety = (
+        restore_service.create_pre_restore_backup
+    )
+
+    # --------------------------------------------------------------
+    # Internal test helpers.
+    # --------------------------------------------------------------
+
+    def attempt_restore():
+
+        return restore_existing_database(
+            operational_db_path=operational,
+            restore_dir=restore_dir,
+            backup_dir=backup_dir,
+        )
+
+    def backup_inventory():
+
+        return {
+            path: file_hash(path)
+            for path in backup_dir.glob(
+                "OutpostX-PreRestore-*.db"
+            )
+        }
+
+    def reset_test():
+
+        cancel_pending_restore(restore_dir)
+
+        real_replace(
+            original_operational,
+            operational,
+        )
+
+        stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+    recovery_results = []
+
+    # --------------------------------------------------------------
+    # Shared critical recovery scenario helper.
+    # --------------------------------------------------------------
+
+    def run_failed_recovery_scenario(
+        scenario_name,
+        failure_mode,
+    ):
+
+        print()
+        print(f"Recovery scenario: {scenario_name}")
+        print("-" * 70)
+
+        reset_test()
+
+        staged_hash = file_hash(staged)
+        staged_content = database_content_hash(staged)
+        manifest_hash = file_hash(manifest)
+
+        previous_backups = backup_inventory()
+
+        captured_safety = {}
+        observations = {}
+
+        original_error = DatabaseReplacementError(
+            "Simulated restoration failure after replacement.",
+            replacement_started=True,
+        )
+
+        rollback_replacement_error = DatabaseReplacementError(
+            "Simulated rollback replacement failure.",
+            replacement_started=True,
+        )
+
+        rollback_validation_error = RestoreError(
+            "Simulated post-rollback validation failure."
+        )
+
+        # ----------------------------------------------------------
+        # Capture the actual verified safety backup.
+        # ----------------------------------------------------------
+
+        def capture_safety_backup(
+            operational_db_path,
+            backup_dir,
+        ):
+
+            path = real_create_safety(
+                operational_db_path,
+                backup_dir,
+            )
+
+            captured_safety["path"] = path
+            captured_safety["hash"] = file_hash(path)
+
+            return path
+
+        # ----------------------------------------------------------
+        # Perform actual restoration, then inject a failure.
+        #
+        # During rollback, optionally inject a second failure.
+        # ----------------------------------------------------------
+
+        def replacement_with_failure(
+            source_path,
+            destination_path,
+        ):
+
+            source_path = Path(source_path)
+
+            if source_path == staged:
+
+                real_replace(
+                    source_path,
+                    destination_path,
+                )
+
+                observations["restore_replacement_completed"] = (
+                    database_content_hash(operational)
+                        == source_content
+                )
+
+                raise original_error
+
+            observations["rollback_replacement_called"] = True
+
+            if failure_mode == "replacement":
+
+                observations["rollback_replacement_failed"] = True
+
+                raise rollback_replacement_error
+
+            real_replace(
+                source_path,
+                destination_path,
+            )
+
+            observations["rollback_replacement_completed"] = (
+                database_content_hash(operational)
+                    == operational_content
+            )
+
+        # ----------------------------------------------------------
+        # Inject a validation failure only after rollback has
+        # actually restored the original operational contents.
+        # ----------------------------------------------------------
+
+        def validation_with_failure(db_path):
+
+            if (
+                failure_mode == "validation"
+                and Path(db_path) == operational
+                and observations.get(
+                    "rollback_replacement_completed",
+                    False,
+                )
+            ):
+
+                observations["rollback_validation_failed"] = True
+
+                raise rollback_validation_error
+
+            return real_validate(db_path)
+
+        # ----------------------------------------------------------
+        # Observe rollback and optionally substitute an
+        # unavailable or unacceptable recovery source.
+        #
+        # The real safety backup remains protected.
+        # ----------------------------------------------------------
+
+        def rollback_with_failure(
+            operational_db_path,
+            safety_backup_path,
+        ):
+
+            observations["requested_safety_backup"] = Path(
+                safety_backup_path
+            )
+
+            observations["rollback_destination"] = Path(
+                operational_db_path
+            )
+
+            observations["contents_before_rollback"] = (
+                database_content_hash(operational)
+            )
+
+            if failure_mode == "missing":
+
+                recovery_source = missing_safety
+
+            elif failure_mode == "invalid":
+
+                recovery_source = invalid_safety
+
+            elif failure_mode == "incompatible":
+
+                recovery_source = incompatible_safety
+
+            else:
+
+                recovery_source = Path(safety_backup_path)
+
+            observations["actual_recovery_source"] = (
+                recovery_source
+            )
+
+            try:
+
+                real_rollback(
+                    operational_db_path,
+                    recovery_source,
+                )
+
+            except Exception as exc:
+
+                observations["actual_recovery_error"] = exc
+
+                raise
+
+            observations["rollback_completed"] = True
+
+        # ----------------------------------------------------------
+        # Execute the scenario.
+        # ----------------------------------------------------------
+
+        caught_error = None
+        unexpected_error = None
+
+        with patch.object(
+            restore_service,
+            "create_pre_restore_backup",
+            side_effect=capture_safety_backup,
+        ) as safety_mock, patch.object(
+            restore_service,
+            "_replace_database_contents",
+            side_effect=replacement_with_failure,
+        ) as replacement_mock, patch.object(
+            restore_service,
+            "validate_restore_compatibility",
+            side_effect=validation_with_failure,
+        ), patch.object(
+            restore_service,
+            "_rollback_database",
+            side_effect=rollback_with_failure,
+        ) as rollback_mock:
+
+            try:
+
+                attempt_restore()
+
+            except RestoreError as exc:
+
+                caught_error = exc
+
+                print(f"    {exc}")
+
+                print(
+                    "    Exception type:",
+                    type(exc).__name__,
+                )
+
+            except Exception as exc:
+
+                unexpected_error = exc
+
+                print(
+                    "    Unexpected exception:",
+                    type(exc).__name__,
+                    str(exc),
+                )
+
+            safety_calls = safety_mock.call_count
+            replacement_calls = replacement_mock.call_count
+            rollback_calls = rollback_mock.call_count
+
+        print(
+            "    Safety backup calls:",
+            safety_calls,
+        )
+
+        print(
+            "    Replacement calls:",
+            replacement_calls,
+        )
+
+        print(
+            "    Rollback calls:",
+            rollback_calls,
+        )
+
+        # ----------------------------------------------------------
+        # Evaluate recovery and file protection.
+        # ----------------------------------------------------------
+
+        safety_path = captured_safety.get("path")
+
+        final_backups = backup_inventory()
+
+        safety_protected = (
+            safety_path is not None
+            and safety_path.is_file()
+            and file_hash(safety_path)
+                == captured_safety["hash"]
+            and database_content_hash(safety_path)
+                == operational_content
+        )
+
+        previous_backups_protected = all(
+            path.is_file()
+            and file_hash(path) == digest
+            for path, digest in previous_backups.items()
+        )
+
+        exactly_one_new_backup = (
+            safety_path is not None
+            and set(final_backups) - set(previous_backups)
+                == {safety_path}
+            and len(final_backups)
+                == len(previous_backups) + 1
+        )
+
+        safety_valid = False
+        pending_valid = False
+        operational_valid_after_test = False
+
+        if safety_path is not None:
+
+            try:
+
+                real_validate(safety_path)
+
+                safety_valid = True
+
+            except RestoreError as exc:
+
+                print(
+                    "    Safety backup validation failed:",
+                    exc,
+                )
+
+        try:
+
+            pending_valid = (
+                validate_pending_restore(restore_dir)
+                    == staged
+            )
+
+        except RestoreError as exc:
+
+            print(
+                "    Pending restore validation failed:",
+                exc,
+            )
+
+        # This validation occurs after removing the injected
+        # failure. It does not change the recovery outcome
+        # previously reported by restore_existing_database().
+
+        try:
+
+            real_validate(operational)
+
+            operational_valid_after_test = True
+
+        except RestoreError as exc:
+
+            print(
+                "    Operational database validation failed:",
+                exc,
+            )
+
+        final_operational_content = (
+            database_content_hash(operational)
+        )
+
+        result = {
+            "scenario": scenario_name,
+            "failure_mode": failure_mode,
+            "error": caught_error,
+            "unexpected_error": unexpected_error,
+            "original_error": original_error,
+            "rollback_replacement_error":
+                rollback_replacement_error,
+            "rollback_validation_error":
+                rollback_validation_error,
+            "safety_path": safety_path,
+            "safety_calls": safety_calls,
+            "replacement_calls": replacement_calls,
+            "rollback_calls": rollback_calls,
+            "observations": observations,
+            "safety_protected": safety_protected,
+            "safety_valid": safety_valid,
+            "previous_backups_protected":
+                previous_backups_protected,
+            "exactly_one_new_backup":
+                exactly_one_new_backup,
+            "operational_contains_source": (
+                final_operational_content == source_content
+            ),
+            "operational_contains_original": (
+                final_operational_content
+                    == operational_content
+            ),
+            "operational_valid_after_test":
+                operational_valid_after_test,
+            "source_protected": (
+                file_hash(source) == source_hash
+                and database_content_hash(source)
+                    == source_content
+            ),
+            "staged_protected": (
+                staged.is_file()
+                and file_hash(staged) == staged_hash
+                and database_content_hash(staged)
+                    == staged_content
+            ),
+            "manifest_protected": (
+                manifest.is_file()
+                and file_hash(manifest) == manifest_hash
+            ),
+            "pending_valid": pending_valid,
+        }
+
+        recovery_results.append(result)
+
+        return result
+
+    # ==============================================================
+    # SCENARIO 1 - Missing recovery source.
+    # ==============================================================
+
+    missing = run_failed_recovery_scenario(
+        "Safety backup cannot be located",
+        "missing",
+    )
+
+    report(
+        "R3C-E01 - Missing safety backup prevents rollback",
+        (
+            missing["observations"].get(
+                "actual_recovery_source"
+            ) == missing_safety
+            and missing["replacement_calls"] == 1
+            and missing["rollback_calls"] == 1
+            and not missing["observations"].get(
+                "rollback_replacement_called",
+                False,
+            )
+            and not missing_safety.exists()
+            and missing["operational_contains_source"]
+        ),
+    )
+
+    report(
+        "R3C-E02 - Missing safety backup produces critical recovery exception",
+        (
+            type(missing["error"])
+                is RestoreRecoveryFailedError
+            and isinstance(
+                missing["error"].recovery_error,
+                RestoreError,
+            )
+            and "does not exist"
+                in str(
+                    missing["error"].recovery_error
+                ).lower()
+        ),
+    )
+
+    # ==============================================================
+    # SCENARIO 2 - Invalid recovery source.
+    # ==============================================================
+
+    invalid = run_failed_recovery_scenario(
+        "Safety backup is not a valid SQLite database",
+        "invalid",
+    )
+
+    report(
+        "R3C-E03 - Invalid safety backup prevents rollback",
+        (
+            type(invalid["error"])
+                is RestoreRecoveryFailedError
+            and invalid["observations"].get(
+                "actual_recovery_source"
+            ) == invalid_safety
+            and invalid["replacement_calls"] == 1
+            and not invalid["observations"].get(
+                "rollback_replacement_called",
+                False,
+            )
+            and "database"
+                in str(
+                    invalid["error"].recovery_error
+                ).lower()
+            and invalid["operational_contains_source"]
+        ),
+    )
+
+    report(
+        "R3C-E04 - Invalid safety backup remains unchanged",
+        (
+            invalid_safety.is_file()
+            and file_hash(invalid_safety)
+                == invalid_safety_hash
+        ),
+    )
+
+    # ==============================================================
+    # SCENARIO 3 - Incompatible recovery source.
+    # ==============================================================
+
+    incompatible = run_failed_recovery_scenario(
+        "Safety backup is incompatible with OutpostX",
+        "incompatible",
+    )
+
+    report(
+        "R3C-E05 - Incompatible safety backup prevents rollback",
+        (
+            type(incompatible["error"])
+                is RestoreRecoveryFailedError
+            and incompatible["observations"].get(
+                "actual_recovery_source"
+            ) == incompatible_safety
+            and incompatible["replacement_calls"] == 1
+            and not incompatible["observations"].get(
+                "rollback_replacement_called",
+                False,
+            )
+            and "interface_profiles"
+                in str(
+                    incompatible["error"].recovery_error
+                ).lower()
+            and incompatible["operational_contains_source"]
+        ),
+    )
+
+    report(
+        "R3C-E06 - Incompatible safety backup remains unchanged",
+        (
+            incompatible_safety.is_file()
+            and file_hash(incompatible_safety)
+                == incompatible_safety_hash
+        ),
+    )
+
+    # ==============================================================
+    # SCENARIO 4 - Rollback replacement failure.
+    # ==============================================================
+
+    replacement = run_failed_recovery_scenario(
+        "Failure during rollback database replacement",
+        "replacement",
+    )
+
+    report(
+        "R3C-E07 - Failure during rollback replacement detected",
+        (
+            replacement["observations"].get(
+                "restore_replacement_completed",
+                False,
+            )
+            and replacement["observations"].get(
+                "rollback_replacement_called",
+                False,
+            )
+            and replacement["observations"].get(
+                "rollback_replacement_failed",
+                False,
+            )
+            and replacement["replacement_calls"] == 2
+            and replacement["operational_contains_source"]
+        ),
+    )
+
+    report(
+        "R3C-E08 - Rollback replacement failure produces critical exception",
+        (
+            type(replacement["error"])
+                is RestoreRecoveryFailedError
+            and replacement["error"].recovery_error.__cause__
+                is replacement["rollback_replacement_error"]
+        ),
+    )
+
+    # ==============================================================
+    # SCENARIO 5 - Post-rollback validation failure.
+    # ==============================================================
+
+    validation = run_failed_recovery_scenario(
+        "Failure during post-rollback validation",
+        "validation",
+    )
+
+    report(
+        "R3C-E09 - Failure during post-rollback validation detected",
+        (
+            validation["observations"].get(
+                "rollback_replacement_completed",
+                False,
+            )
+            and validation["observations"].get(
+                "rollback_validation_failed",
+                False,
+            )
+            and validation["replacement_calls"] == 2
+            and validation["operational_contains_original"]
+        ),
+    )
+
+    report(
+        "R3C-E10 - Unvalidated recovery is not reported as successful",
+        (
+            type(validation["error"])
+                is RestoreRecoveryFailedError
+            and not isinstance(
+                validation["error"],
+                RestoreRecoveredError,
+            )
+            and not validation["observations"].get(
+                "rollback_completed",
+                False,
+            )
+            and validation["error"].recovery_error.__cause__
+                is validation["rollback_validation_error"]
+        ),
+    )
+
+    # ==============================================================
+    # Combined critical recovery and file protection checks.
+    # ==============================================================
+
+    print()
+    print("Combined critical recovery and file protection checks")
+    print("-" * 70)
+
+    # --------------------------------------------------------------
+    # R3C-E11 - Correct critical exception type.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E11 - RestoreRecoveryFailedError correctly raised",
+        (
+            len(recovery_results) == 5
+            and all(
+                type(result["error"])
+                    is RestoreRecoveryFailedError
+                and result["unexpected_error"] is None
+                for result in recovery_results
+            )
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E12 - Original restoration exception preserved.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E12 - Original restoration exception preserved",
+        all(
+            type(result["error"])
+                is RestoreRecoveryFailedError
+            and result["error"].restore_error
+                is result["original_error"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E13 - Actual recovery exception preserved.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E13 - Recovery exception preserved",
+        all(
+            type(result["error"])
+                is RestoreRecoveryFailedError
+            and isinstance(
+                result["error"].recovery_error,
+                RestoreError,
+            )
+            and result["error"].recovery_error
+                is result["observations"].get(
+                    "actual_recovery_error"
+                )
+            and result["error"].__cause__
+                is result["error"].recovery_error
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E14 - Correct safety backup path reported.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E14 - Correct safety backup path reported",
+        all(
+            type(result["error"])
+                is RestoreRecoveryFailedError
+            and result["safety_path"] is not None
+            and result["error"].safety_backup_path
+                == result["safety_path"]
+            and result["observations"].get(
+                "requested_safety_backup"
+            ) == result["safety_path"]
+            and result["safety_path"].is_file()
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E15 - Critical failure message.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E15 - Critical failure message correctly generated",
+        all(
+            type(result["error"])
+                is RestoreRecoveryFailedError
+            and "critical"
+                in str(result["error"]).lower()
+            and str(result["original_error"])
+                in str(result["error"])
+            and str(result["error"].recovery_error)
+                in str(result["error"])
+            and str(result["safety_path"])
+                in str(result["error"])
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E16 - No repeated automatic rollback attempts.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E16 - No repeated automatic rollback attempts",
+        all(
+            result["safety_calls"] == 1
+            and result["rollback_calls"] == 1
+            and not result["observations"].get(
+                "rollback_completed",
+                False,
+            )
+            and result["replacement_calls"] == (
+                1 if result["failure_mode"] in (
+                    "missing",
+                    "invalid",
+                    "incompatible",
+                ) else 2
+            )
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E17 - Original selected backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E17 - Original selected backup remains protected",
+        (
+            all(
+                result["source_protected"]
+                for result in recovery_results
+            )
+            and file_hash(source) == source_hash
+            and database_content_hash(source)
+                == source_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E18 - Available safety backup protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E18 - Available safety backups remain protected",
+        all(
+            result["safety_protected"]
+            and result["safety_valid"]
+            and result["previous_backups_protected"]
+            and result["exactly_one_new_backup"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E19 - Staged database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E19 - Staged database remains protected",
+        all(
+            result["staged_protected"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E20 - Pending restore manifest protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E20 - Pending restore manifest remains protected",
+        all(
+            result["manifest_protected"]
+            and result["pending_valid"]
+            for result in recovery_results
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E21 - Reference database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E21 - Reference database remains protected",
+        (
+            file_hash(reference) == reference_hash
+            and database_content_hash(reference)
+                == reference_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E22 - Original operational reference protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E22 - Original operational backup remains protected",
+        (
+            file_hash(original_operational)
+                == original_operational_hash
+            and database_content_hash(original_operational)
+                == operational_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E23 - Verify final operational contents.
+    #
+    # The first four scenarios fail before rollback can
+    # restore the original operational contents.
+    #
+    # The fifth scenario restores those contents but fails
+    # the required post-rollback validation.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E23 - Final operational contents match failure scenarios",
+        (
+            all(
+                result["operational_contains_source"]
+                and not result["operational_contains_original"]
+                for result in (
+                    missing,
+                    invalid,
+                    incompatible,
+                    replacement,
+                )
+            )
+            and validation["operational_contains_original"]
+            and not validation["operational_contains_source"]
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-E24 - All failures preserve recovery resources.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-E24 - All critical failures preserve recovery resources",
+        (
+            len(recovery_results) == 5
+            and all(
+                type(result["error"])
+                    is RestoreRecoveryFailedError
+                and result["observations"].get(
+                    "restore_replacement_completed",
+                    False,
+                )
+                and result["safety_protected"]
+                and result["safety_valid"]
+                and result["source_protected"]
+                and result["staged_protected"]
+                and result["manifest_protected"]
+                and result["pending_valid"]
+                for result in recovery_results
+            )
+        ),
+    )
+
+
+# ----------------------------------------------------------------------
+# R3C-6F - Exception reporting and file preservation regression
+# ----------------------------------------------------------------------
+
+def run_exception_regression_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+    """
+    Verify restore exception contracts and defensive recovery
+    following an unexpected replacement exception.
+
+    Verify that exception attributes, exception inheritance,
+    and recovery resources remain protected.
+
+    All database replacement operations use disposable copies.
+    """
+
+    print()
+    print("=" * 70)
+    print("R3C-6F - Exception reporting and file preservation regression")
+    print("=" * 70)
+
+    work_dir = test_dir / "exception_regression_tests"
+    work_dir.mkdir()
+
+    backup_dir = work_dir / "backup"
+    restore_dir = work_dir / "restore"
+
+    backup_dir.mkdir()
+    restore_dir.mkdir()
+
+    # ==============================================================
+    # GROUP 1 - Exception class contracts
+    # ==============================================================
+
+    print()
+    print("Exception class contracts")
+    print("-" * 70)
+
+    # These exception objects are used only to verify the
+    # exception class interfaces. No database access occurs.
+
+    example_safety = work_dir / "example_safety_backup.db"
+
+    original_error = RuntimeError(
+        "Example original restoration error."
+    )
+
+    recovery_error = RuntimeError(
+        "Example automatic recovery error."
+    )
+
+    replacement_exception = DatabaseReplacementError(
+        "Example replacement error.",
+        replacement_started=True,
+    )
+
+    prerequisite_exception = DatabaseReplacementError(
+        "Example replacement prerequisite error.",
+        replacement_started=False,
+    )
+
+    recovered_exception = RestoreRecoveredError(
+        "Example successful recovery.",
+        safety_backup_path=example_safety,
+        restore_error=original_error,
+    )
+
+    critical_exception = RestoreRecoveryFailedError(
+        "Example critical recovery failure.",
+        safety_backup_path=example_safety,
+        restore_error=original_error,
+        recovery_error=recovery_error,
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F01 - Exception class inheritance.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F01 - Restore exception class inheritance",
+        (
+            issubclass(RestoreError, RuntimeError)
+            and issubclass(
+                DatabaseReplacementError,
+                RestoreError,
+            )
+            and issubclass(
+                RestoreRecoveredError,
+                RestoreError,
+            )
+            and issubclass(
+                RestoreRecoveryFailedError,
+                RestoreError,
+            )
+            and not issubclass(
+                RestoreRecoveredError,
+                RestoreRecoveryFailedError,
+            )
+            and not issubclass(
+                RestoreRecoveryFailedError,
+                RestoreRecoveredError,
+            )
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F02 - DatabaseReplacementError constructor.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F02 - DatabaseReplacementError constructor and attributes",
+        (
+            str(replacement_exception)
+                == "Example replacement error."
+            and replacement_exception.replacement_started
+                is True
+            and str(prerequisite_exception)
+                == "Example replacement prerequisite error."
+            and prerequisite_exception.replacement_started
+                is False
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F03 - RestoreRecoveredError constructor.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F03 - RestoreRecoveredError constructor and attributes",
+        (
+            str(recovered_exception)
+                == "Example successful recovery."
+            and recovered_exception.safety_backup_path
+                == example_safety
+            and recovered_exception.restore_error
+                is original_error
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F04 - RestoreRecoveryFailedError constructor.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F04 - RestoreRecoveryFailedError constructor and attributes",
+        (
+            str(critical_exception)
+                == "Example critical recovery failure."
+            and critical_exception.safety_backup_path
+                == example_safety
+            and critical_exception.restore_error
+                is original_error
+            and critical_exception.recovery_error
+                is recovery_error
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F05 - Unavailable safety backup path.
+    # --------------------------------------------------------------
+
+    no_safety_exception = RestoreRecoveryFailedError(
+        "Example recovery failure without safety backup.",
+        safety_backup_path=None,
+        restore_error=original_error,
+        recovery_error=recovery_error,
+    )
+
+    report(
+        "R3C-F05 - Critical exception supports unavailable safety backup path",
+        (
+            no_safety_exception.safety_backup_path is None
+            and no_safety_exception.restore_error
+                is original_error
+            and no_safety_exception.recovery_error
+                is recovery_error
+            and isinstance(
+                no_safety_exception,
+                RestoreError,
+            )
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # Internal helper for general exception handling.
+    # --------------------------------------------------------------
+
+    def caught_by_general_handler(exception):
+
+        try:
+
+            raise exception
+
+        except RestoreError as exc:
+
+            return (
+                exc is exception
+                and type(exc) is type(exception)
+            )
+
+        except Exception:
+
+            return False
+
+    # --------------------------------------------------------------
+    # R3C-F06 - General handler catches replacement exception.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F06 - General handler catches replacement exception",
+        caught_by_general_handler(
+            replacement_exception
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F07 - General handler catches recovered exception.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F07 - General handler catches recovered exception",
+        caught_by_general_handler(
+            recovered_exception
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F08 - General handler catches critical exception.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F08 - General handler catches critical recovery exception",
+        caught_by_general_handler(
+            critical_exception
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F09 - Specialized exception handler ordering.
+    #
+    # This demonstrates how future startup integration
+    # can distinguish restoration outcomes.
+    # --------------------------------------------------------------
+
+    def classify_restore_exception(exception):
+
+        try:
+
+            raise exception
+
+        except RestoreRecoveryFailedError:
+
+            return "CRITICAL"
+
+        except RestoreRecoveredError:
+
+            return "RECOVERED"
+
+        except RestoreError:
+
+            return "FAILED"
+
+        except Exception:
+
+            return "UNEXPECTED"
+
+    report(
+        "R3C-F09 - Specialized handlers correctly distinguish outcomes",
+        (
+            classify_restore_exception(
+                critical_exception
+            ) == "CRITICAL"
+            and classify_restore_exception(
+                no_safety_exception
+            ) == "CRITICAL"
+            and classify_restore_exception(
+                recovered_exception
+            ) == "RECOVERED"
+            and classify_restore_exception(
+                replacement_exception
+            ) == "FAILED"
+            and classify_restore_exception(
+                RestoreError("Example restore failure.")
+            ) == "FAILED"
+            and classify_restore_exception(
+                RuntimeError("Example unexpected failure.")
+            ) == "UNEXPECTED"
+        ),
+    )
+
+    # ==============================================================
+    # GROUP 2 - Unexpected replacement exception
+    # ==============================================================
+
+    print()
+    print("Unexpected replacement exception recovery")
+    print("-" * 70)
+
+    # --------------------------------------------------------------
+    # Prepare independent test databases.
+    # --------------------------------------------------------------
+
+    reference_hash = file_hash(reference)
+    reference_content = database_content_hash(reference)
+
+    source = make_test_copy(
+        reference,
+        work_dir,
+        "selected_backup.db",
+    )
+
+    operational = make_test_copy(
+        reference,
+        work_dir,
+        "operational.db",
+    )
+
+    modify_database(
+        source,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C EXCEPTION SOURCE TEST', NULL);
+        """,
+    )
+
+    modify_database(
+        operational,
+        """
+        INSERT INTO folders (name, parentidx)
+        VALUES ('R3C EXCEPTION OPERATIONAL TEST', NULL);
+        """,
+    )
+
+    source_hash = file_hash(source)
+    source_content = database_content_hash(source)
+
+    operational_content = database_content_hash(operational)
+
+    # --------------------------------------------------------------
+    # Create an existing safety backup to verify that a
+    # subsequent recovery does not overwrite it.
+    # --------------------------------------------------------------
+
+    previous_safety = create_pre_restore_backup(
+        operational,
+        backup_dir,
+    )
+
+    previous_safety_hash = file_hash(previous_safety)
+
+    previous_safety_content = (
+        database_content_hash(previous_safety)
+    )
+
+    # --------------------------------------------------------------
+    # Stage the selected backup.
+    # --------------------------------------------------------------
+
+    stage_restore(
+        source,
+        operational,
+        restore_dir,
+    )
+
+    staged = restore_dir / "pending_restore.db"
+    manifest = restore_dir / "pending_restore.json"
+
+    staged_hash = file_hash(staged)
+    staged_content = database_content_hash(staged)
+
+    manifest_hash = file_hash(manifest)
+
+    # --------------------------------------------------------------
+    # Preserve references to real production functions.
+    # --------------------------------------------------------------
+
+    real_replace = restore_service._replace_database_contents
+    real_rollback = restore_service._rollback_database
+
+    real_create_safety = (
+        restore_service.create_pre_restore_backup
+    )
+
+    real_validate = (
+        restore_service.validate_restore_compatibility
+    )
+
+    captured_safety = {}
+    observations = {}
+
+    # This is deliberately NOT a RestoreError or a
+    # DatabaseReplacementError.
+
+    unexpected_replacement_error = RuntimeError(
+        "Simulated unexpected Python exception after replacement."
+    )
+
+    # --------------------------------------------------------------
+    # Capture the actual newly created safety backup.
+    # --------------------------------------------------------------
+
+    def capture_safety_backup(
+        operational_db_path,
+        backup_dir,
+    ):
+
+        path = real_create_safety(
+            operational_db_path,
+            backup_dir,
+        )
+
+        captured_safety["path"] = path
+        captured_safety["hash"] = file_hash(path)
+
+        return path
+
+    # --------------------------------------------------------------
+    # Perform actual database replacement, then inject
+    # an unexpected Python exception.
+    #
+    # Allow the subsequent rollback replacement to execute
+    # normally using the production implementation.
+    # --------------------------------------------------------------
+
+    def replacement_with_unexpected_failure(
+        source_path,
+        destination_path,
+    ):
+
+        real_replace(
+            source_path,
+            destination_path,
+        )
+
+        if Path(source_path) == staged:
+
+            observations["replacement_completed"] = (
+                database_content_hash(operational)
+                    == source_content
+            )
+
+            raise unexpected_replacement_error
+
+        observations["rollback_replacement_completed"] = (
+            database_content_hash(operational)
+                == operational_content
+        )
+
+    # --------------------------------------------------------------
+    # Observe the actual rollback operation.
+    # --------------------------------------------------------------
+
+    def capture_rollback(
+        operational_db_path,
+        safety_backup_path,
+    ):
+
+        observations["rollback_source"] = Path(
+            safety_backup_path
+        )
+
+        observations["rollback_destination"] = Path(
+            operational_db_path
+        )
+
+        real_rollback(
+            operational_db_path,
+            safety_backup_path,
+        )
+
+        observations["rollback_completed"] = True
+
+    # --------------------------------------------------------------
+    # Execute restoration with the unexpected exception.
+    # --------------------------------------------------------------
+
+    caught_error = None
+    other_error = None
+
+    with patch.object(
+        restore_service,
+        "create_pre_restore_backup",
+        side_effect=capture_safety_backup,
+    ) as safety_mock, patch.object(
+        restore_service,
+        "_replace_database_contents",
+        side_effect=replacement_with_unexpected_failure,
+    ) as replacement_mock, patch.object(
+        restore_service,
+        "_rollback_database",
+        side_effect=capture_rollback,
+    ) as rollback_mock:
+
+        try:
+
+            restore_existing_database(
+                operational_db_path=operational,
+                restore_dir=restore_dir,
+                backup_dir=backup_dir,
+            )
+
+        except RestoreError as exc:
+
+            caught_error = exc
+
+            print(f"    {exc}")
+
+            print(
+                "    Exception type:",
+                type(exc).__name__,
+            )
+
+        except Exception as exc:
+
+            other_error = exc
+
+            print(
+                "    Unexpected exception:",
+                type(exc).__name__,
+                str(exc),
+            )
+
+        safety_calls = safety_mock.call_count
+        replacement_calls = replacement_mock.call_count
+        rollback_calls = rollback_mock.call_count
+
+    print(
+        "    Safety backup calls:",
+        safety_calls,
+    )
+
+    print(
+        "    Replacement calls:",
+        replacement_calls,
+    )
+
+    print(
+        "    Rollback calls:",
+        rollback_calls,
+    )
+
+    safety_path = captured_safety.get("path")
+
+    # --------------------------------------------------------------
+    # R3C-F10 - Unexpected exception triggers conservative rollback.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F10 - Unexpected replacement exception triggers rollback",
+        (
+            type(caught_error) is RestoreRecoveredError
+            and other_error is None
+            and observations.get(
+                "replacement_completed",
+                False,
+            )
+            and observations.get(
+                "rollback_replacement_completed",
+                False,
+            )
+            and observations.get(
+                "rollback_completed",
+                False,
+            )
+            and safety_calls == 1
+            and replacement_calls == 2
+            and rollback_calls == 1
+            and safety_path is not None
+            and observations.get(
+                "rollback_source"
+            ) == safety_path
+            and observations.get(
+                "rollback_destination"
+            ) == operational
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F11 - Original contents recovered and validated.
+    # --------------------------------------------------------------
+
+    operational_valid = False
+
+    try:
+
+        real_validate(operational)
+
+        operational_valid = True
+
+    except RestoreError as exc:
+
+        print(
+            "    Recovered database validation failed:",
+            exc,
+        )
+
+    report(
+        "R3C-F11 - Original contents recovered following unexpected exception",
+        (
+            operational_valid
+            and source_content != operational_content
+            and database_content_hash(operational)
+                == operational_content
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F12 - Original unexpected exception preserved.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F12 - Unexpected exception preserved in recovery exception",
+        (
+            type(caught_error) is RestoreRecoveredError
+            and type(caught_error.restore_error)
+                is RuntimeError
+            and caught_error.restore_error
+                is unexpected_replacement_error
+            and caught_error.__cause__
+                is unexpected_replacement_error
+            and caught_error.safety_backup_path
+                == safety_path
+            and str(unexpected_replacement_error)
+                in str(caught_error)
+        ),
+    )
+
+    # ==============================================================
+    # GROUP 3 - Final recovery resource protection
+    # ==============================================================
+
+    print()
+    print("Final recovery resource protection")
+    print("-" * 70)
+
+    # --------------------------------------------------------------
+    # Validate the newly created safety backup.
+    # --------------------------------------------------------------
+
+    safety_valid = False
+
+    if safety_path is not None:
+
+        try:
+
+            real_validate(safety_path)
+
+            safety_valid = True
+
+        except RestoreError as exc:
+
+            print(
+                "    Safety backup validation failed:",
+                exc,
+            )
+
+    pending_valid = False
+
+    try:
+
+        pending_valid = (
+            validate_pending_restore(restore_dir)
+                == staged
+        )
+
+    except RestoreError as exc:
+
+        print(
+            "    Pending restore validation failed:",
+            exc,
+        )
+
+    # --------------------------------------------------------------
+    # R3C-F13 - Recovery resources preserved.
+    # --------------------------------------------------------------
+
+    final_backups = set(
+        backup_dir.glob("OutpostX-PreRestore-*.db")
+    )
+
+    report(
+        "R3C-F13 - Recovery resources preserved following unexpected exception",
+        (
+            source.is_file()
+            and file_hash(source) == source_hash
+            and database_content_hash(source)
+                == source_content
+            and safety_path is not None
+            and safety_path.is_file()
+            and safety_valid
+            and file_hash(safety_path)
+                == captured_safety["hash"]
+            and database_content_hash(safety_path)
+                == operational_content
+            and previous_safety.is_file()
+            and file_hash(previous_safety)
+                == previous_safety_hash
+            and database_content_hash(previous_safety)
+                == previous_safety_content
+            and previous_safety_content
+                == operational_content
+            and safety_path != previous_safety
+            and final_backups == {
+                previous_safety,
+                safety_path,
+            }
+            and staged.is_file()
+            and file_hash(staged) == staged_hash
+            and database_content_hash(staged)
+                == staged_content
+            and manifest.is_file()
+            and file_hash(manifest) == manifest_hash
+            and pending_valid
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3C-F14 - Final reference database protection.
+    # --------------------------------------------------------------
+
+    report(
+        "R3C-F14 - Reference database remains protected",
+        (
+            file_hash(reference) == reference_hash
+            and database_content_hash(reference)
+                == reference_content
+        ),
     )
 
 

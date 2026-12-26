@@ -50,7 +50,8 @@ from services.restore_service import (
     restore_existing_database,
     RestoreRecoveredError,
     RestoreRecoveryFailedError,
-    restore_missing_database,    
+    restore_missing_database,
+    restore_damaged_database,    
 )
 
 # ----------------------------------------------------------------------
@@ -756,6 +757,7 @@ def run_tests(source: Path) -> None:
         run_failed_recovery_tests(reference, test_dir)
         run_exception_regression_tests(reference, test_dir)    
         run_missing_database_tests(reference, test_dir,)        # Run missing operational database restoration tests.
+        run_damaged_database_tests(reference, test_dir,)        # Run damaged operational database restoration tests.
 
 
     # ------------------------------------------------------------------
@@ -7292,7 +7294,442 @@ def run_missing_database_tests(
         raise RuntimeError(
             "R3D-08: Database or staging protection failed."
         )
-    
+
+# ----------------------------------------------------------------------
+# R3E - Damaged operational database restoration tests
+# ----------------------------------------------------------------------
+
+def run_damaged_database_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3E - DAMAGED OPERATIONAL DATABASE RESTORATION")
+    print("=" * 70)
+
+    # Create an isolated test environment.
+
+    working_dir = test_dir / "damaged_database_tests"
+    working_dir.mkdir()
+
+    restore_dir = working_dir / "restore"
+    restore_dir.mkdir()
+
+    backup_dir = working_dir / "backup"
+    backup_dir.mkdir()
+
+    operational = working_dir / "outpostx.db"
+
+    source = make_test_copy(
+        reference,
+        working_dir,
+        "selected_backup.db",
+    )
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    stage_restore(
+        source,
+        operational,
+        restore_dir,
+    )
+
+    # Capture original fingerprints.
+
+    source_hash = file_hash(source)
+    staged_hash = file_hash(staged_database)
+    manifest_hash = file_hash(manifest_path)
+
+    staged_content = database_content_hash(
+        staged_database
+    )
+
+    def staging_unchanged() -> bool:
+        return (
+            source.is_file()
+            and staged_database.is_file()
+            and manifest_path.is_file()
+            and file_hash(source) == source_hash
+            and file_hash(staged_database) == staged_hash
+            and file_hash(manifest_path) == manifest_hash
+        )
+
+    damaged_data = b"Simulated damaged SQLite database"
+
+    # Create a damaged database and simulated sidecar files.
+
+    operational.write_bytes(damaged_data)
+
+    sidecars = {}
+
+    for suffix in ("-wal", "-shm", "-journal"):
+
+        sidecar = operational.with_name(
+            operational.name + suffix
+        )
+
+        sidecar.write_bytes(
+            f"Simulated SQLite {suffix} data".encode()
+        )
+
+        sidecars[sidecar.name] = file_hash(sidecar)
+
+    damaged_hash = file_hash(operational)
+
+    # --------------------------------------------------------------
+    # R3E-01: Restore damaged operational database
+    # --------------------------------------------------------------
+
+    restored, preserved = restore_damaged_database(
+        operational,
+        restore_dir,
+        backup_dir,
+    )
+
+    validate_restore_compatibility(restored)
+
+    report(
+        "R3E-01: Damaged operational database restored",
+        restored == operational.resolve()
+        and operational.is_file()
+        and preserved.is_dir(),
+    )
+
+    # --------------------------------------------------------------
+    # R3E-02: Verify original damaged database preserved
+    # --------------------------------------------------------------
+
+    preserved_database = preserved / operational.name
+
+    report(
+        "R3E-02: Original damaged database preserved unchanged",
+        preserved_database.is_file()
+        and file_hash(preserved_database) == damaged_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3E-03: Verify SQLite sidecar preservation
+    # --------------------------------------------------------------
+
+    for name, original_hash in sidecars.items():
+
+        preserved_sidecar = preserved / name
+
+        report(
+            f"R3E-03: SQLite sidecar preserved: {name}",
+            preserved_sidecar.is_file()
+            and file_hash(preserved_sidecar) == original_hash
+            and not (working_dir / name).exists(),
+        )
+
+    # --------------------------------------------------------------
+    # R3E-04: Verify restored database contents
+    # --------------------------------------------------------------
+
+    report(
+        "R3E-04: Restored database contents match staged database",
+        database_content_hash(operational) == staged_content,
+    )
+
+    # --------------------------------------------------------------
+    # R3E-05: Verify source and staging protection
+    # --------------------------------------------------------------
+
+    report(
+        "R3E-05: Selected backup and staged files unchanged",
+        staging_unchanged(),
+    )
+
+    # --------------------------------------------------------------
+    # R3E-06: Reject healthy operational database
+    # --------------------------------------------------------------
+
+    healthy_hash = file_hash(operational)
+    directories_before = set(backup_dir.iterdir())
+
+    expect_operation_error(
+        "R3E-06: Reject healthy operational database",
+        lambda: restore_damaged_database(
+            operational,
+            restore_dir,
+            backup_dir,
+        ),
+        "Operational database damage was not detected",
+    )
+
+    if (
+        file_hash(operational) != healthy_hash
+        or set(backup_dir.iterdir()) != directories_before
+    ):
+        raise RuntimeError(
+            "R3E-06: Healthy database protection failed."
+        )
+
+    # --------------------------------------------------------------
+    # R3E-07: Reject invalid pending restore
+    # --------------------------------------------------------------
+
+    operational.write_bytes(damaged_data)
+
+    empty_restore_dir = working_dir / "empty_restore"
+    empty_restore_dir.mkdir()
+
+    expect_operation_error(
+        "R3E-07: Reject missing pending restore",
+        lambda: restore_damaged_database(
+            operational,
+            empty_restore_dir,
+            backup_dir,
+        ),
+        "No pending database restore",
+    )
+
+    if (
+        file_hash(operational) != damaged_hash
+        or set(backup_dir.iterdir()) != directories_before
+    ):
+        raise RuntimeError(
+            "R3E-07: Original database protection failed."
+        )
+
+    # --------------------------------------------------------------
+    # R3E-08: Preservation directory name collision
+    # --------------------------------------------------------------
+
+    fixed_time = datetime(2026, 12, 26, 12, 0, 0)
+
+    existing_dir = (
+        backup_dir / "OutpostX-Damaged-20261226-120000"
+    )
+
+    existing_dir.mkdir()
+
+    marker = existing_dir / "outpostx.db"
+    marker.write_bytes(b"Previously preserved database")
+
+    marker_hash = file_hash(marker)
+
+    with patch.object(
+        restore_service,
+        "datetime",
+    ) as mock_datetime:
+
+        mock_datetime.now.return_value = fixed_time
+
+        # Preserve timestamp parsing used by manifest validation.
+        mock_datetime.fromisoformat.side_effect = (
+            datetime.fromisoformat
+        )
+
+        restored, preserved = restore_damaged_database(
+            operational,
+            restore_dir,
+            backup_dir,
+        )
+
+    report(
+        "R3E-08: Preservation directory collision handled",
+        preserved == backup_dir / (
+            "OutpostX-Damaged-20261226-120000-001"
+        )
+        and marker.is_file()
+        and file_hash(marker) == marker_hash
+        and file_hash(
+            preserved / operational.name
+        ) == damaged_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3E-09: Simulated partial preservation failure
+    # --------------------------------------------------------------
+
+    operational.write_bytes(damaged_data)
+
+    sidecar = operational.with_name(
+        operational.name + "-wal"
+    )
+
+    sidecar.write_bytes(b"Simulated residual WAL data")
+    sidecar_hash = file_hash(sidecar)
+
+    directories_before = set(backup_dir.iterdir())
+
+    original_rename = Path.rename
+
+    def fail_sidecar_rename(path, destination):
+
+        if path == sidecar:
+            raise OSError(
+                "Simulated sidecar preservation failure"
+            )
+
+        return original_rename(path, destination)
+
+    with patch.object(
+        Path,
+        "rename",
+        new=fail_sidecar_rename,
+    ):
+
+        expect_operation_error(
+            "R3E-09: Simulated partial preservation failure",
+            lambda: restore_damaged_database(
+                operational,
+                restore_dir,
+                backup_dir,
+            ),
+            "Simulated sidecar preservation failure",
+        )
+
+    new_directories = (
+        set(backup_dir.iterdir()) - directories_before
+    )
+
+    if len(new_directories) != 1:
+        raise RuntimeError(
+            "R3E-09: Unexpected preservation directories."
+        )
+
+    partial_dir = new_directories.pop()
+
+    if (
+        operational.exists()
+        or not sidecar.is_file()
+        or file_hash(sidecar) != sidecar_hash
+        or not (partial_dir / operational.name).is_file()
+        or file_hash(
+            partial_dir / operational.name
+        ) != damaged_hash
+        or not staging_unchanged()
+    ):
+        raise RuntimeError(
+            "R3E-09: Partial preservation protection failed."
+        )
+
+    # Clean up the disposable residual sidecar before
+    # preparing the next test.
+
+    sidecar.unlink()
+
+    # --------------------------------------------------------------
+    # R3E-10: Simulated database recreation failure
+    # --------------------------------------------------------------
+
+    operational.write_bytes(damaged_data)
+
+    directories_before = set(backup_dir.iterdir())
+
+    with patch.object(
+        restore_service,
+        "backup_database",
+        side_effect=BackupError(
+            "Simulated database recreation failure"
+        ),
+    ):
+
+        expect_operation_error(
+            "R3E-10: Simulated database recreation failure",
+            lambda: restore_damaged_database(
+                operational,
+                restore_dir,
+                backup_dir,
+            ),
+            "Simulated database recreation failure",
+        )
+
+    new_directories = (
+        set(backup_dir.iterdir()) - directories_before
+    )
+
+    if len(new_directories) != 1:
+        raise RuntimeError(
+            "R3E-10: Unexpected preservation directories."
+        )
+
+    failure_dir = new_directories.pop()
+
+    if (
+        operational.exists()
+        or not (failure_dir / operational.name).is_file()
+        or file_hash(
+            failure_dir / operational.name
+        ) != damaged_hash
+        or not staging_unchanged()
+    ):
+        raise RuntimeError(
+            "R3E-10: Preserved database protection failed."
+        )
+
+    # --------------------------------------------------------------
+    # R3E-11: Damage cannot safely be established
+    # --------------------------------------------------------------
+
+    # Recreate a healthy disposable operational database.
+
+    restore_missing_database(
+        operational,
+        restore_dir,
+    )
+
+    healthy_hash = file_hash(operational)
+
+    directories_before = set(backup_dir.iterdir())
+
+    original_connect = sqlite3.connect
+
+    def fail_operational_connect(*args, **kwargs):
+
+        if args and str(args[0]) == (
+            operational.resolve().as_uri() + "?mode=ro"
+        ):
+            raise sqlite3.OperationalError(
+                "database is locked"
+            )
+
+        return original_connect(*args, **kwargs)
+
+    original_connect = sqlite3.connect
+
+    def fail_operational_connect(*args, **kwargs):
+
+        if args and str(args[0]) == (
+            operational.resolve().as_uri() + "?mode=ro"
+        ):
+            raise sqlite3.OperationalError(
+                "database is locked"
+            )
+
+        return original_connect(*args, **kwargs)
+
+    with patch.object(
+        restore_service.sqlite3,
+        "connect",
+        new=fail_operational_connect,
+    ):
+
+        expect_operation_error(
+            "R3E-11: Reject inaccessible operational database",
+            lambda: restore_damaged_database(
+                operational,
+                restore_dir,
+                backup_dir,
+            ),
+            "Unable to establish operational database condition",
+        )
+
+    if (
+        not operational.is_file()
+        or file_hash(operational) != healthy_hash
+        or set(backup_dir.iterdir()) != directories_before
+        or not staging_unchanged()
+    ):
+        raise RuntimeError(
+            "R3E-11: Inaccessible database protection failed."
+        )
+
 
 # ----------------------------------------------------------------------
 # Program entry point

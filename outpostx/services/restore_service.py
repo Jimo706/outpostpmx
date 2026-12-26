@@ -1838,3 +1838,242 @@ def restore_missing_database(
             f"{exc}\n\n"
             "Do not continue normal OutpostX operation."
         ) from exc
+
+
+# ----------------------------------------------------------------------
+# Damaged operational database detection
+# ----------------------------------------------------------------------
+
+def _is_database_damaged(
+    database_path: Path | str,
+) -> bool:
+    """
+    Determine whether an operational database is
+    demonstrably damaged.
+
+    Returns:
+        True  - Database damage confirmed.
+        False - No database damage detected.
+
+    Raises:
+        RestoreError if the database cannot be safely
+        examined or its condition cannot be established.
+
+    Compatible with Python 3.10.
+    """
+
+    database = Path(database_path).expanduser()
+
+    try:
+        # Reject missing files, directories, and symbolic links
+
+        if database.is_symlink() or not database.is_file():
+            raise RestoreError(
+                "Operational database is not a regular file:\n"
+                f"{database}"
+            )
+
+        # Check the SQLite file header.
+
+        with database.open("rb") as stream:
+            header = stream.read(16)
+
+        if header != b"SQLite format 3\x00":
+            return True
+
+        # Avoid opening a suspect database with residual
+        # SQLite sidecar files.
+
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = database.with_name(
+                database.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                raise RestoreError(
+                    "Database damage cannot be safely "
+                    "established with residual SQLite files:\n"
+                    f"{sidecar}"
+                )
+
+        # Check internal SQLite database integrity.
+
+        uri = database.resolve().as_uri() + "?mode=ro"
+
+        connection = sqlite3.connect(uri, uri=True)
+
+        try:
+            results = connection.execute(
+                "PRAGMA integrity_check"
+            ).fetchall()
+
+        finally:
+            connection.close()
+
+        if results == [("ok",)]:
+            return False
+
+        if results:
+            return True
+
+        raise RestoreError(
+            "Database integrity check returned no results."
+        )
+
+    except (OSError, sqlite3.Error, RuntimeError) as exc:
+        raise RestoreError(
+            "Unable to establish operational database "
+            "condition:\n"
+            f"{database}\n\n"
+            f"{exc}"
+        ) from exc
+
+# ----------------------------------------------------------------------
+# Damaged operational database restoration
+# ----------------------------------------------------------------------
+
+def restore_damaged_database(
+    operational_db_path: Path | str,
+    restore_dir: Path | str,
+    backup_dir: Path | str,
+) -> tuple[Path, Path]:
+    """
+    Preserve a damaged operational database and restore
+    a verified staged database.
+
+    The damaged database and associated SQLite files
+    are moved into a unique preservation directory.
+
+    No attempt is made to repair the damaged database
+    or automatically reverse a partial preservation.
+
+    Returns:
+        Tuple containing:
+            Restored operational database path.
+            Damaged database preservation directory.
+
+    Raises:
+        RestoreError if preservation or restoration fails.
+    """
+
+    damaged_dir = None
+
+    try:
+        operational = Path(operational_db_path).expanduser()
+        directory = Path(restore_dir).expanduser().resolve()
+        backups = Path(backup_dir).expanduser().resolve()
+
+        # --------------------------------------------------------------
+        # Validate pending restore before modifying any files.
+        # --------------------------------------------------------------
+
+        validate_pending_restore(directory)
+
+        # --------------------------------------------------------------
+        # Confirm operational database damage.
+        # --------------------------------------------------------------
+
+        if not _is_database_damaged(operational):
+            raise RestoreError(
+                "Operational database damage was not detected:\n"
+                f"{operational}"
+            )
+
+        operational = operational.resolve()
+
+        # --------------------------------------------------------------
+        # Identify files requiring preservation.
+        # --------------------------------------------------------------
+
+        files_to_preserve = [operational]
+
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = operational.with_name(
+                operational.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                if sidecar.is_symlink() or not sidecar.is_file():
+                    raise RestoreError(
+                        "SQLite sidecar is not a regular file:\n"
+                        f"{sidecar}"
+                    )
+
+                files_to_preserve.append(sidecar)
+
+        # --------------------------------------------------------------
+        # Create a unique damaged database preservation directory.
+        # --------------------------------------------------------------
+
+        backups.mkdir(parents=True, exist_ok=True)
+
+        timestamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+
+        base_name = f"OutpostX-Damaged-{timestamp}"
+        candidate = backups / base_name
+
+        counter = 0
+
+        while True:
+            try:
+                candidate.mkdir(exist_ok=False)
+                damaged_dir = candidate
+                break
+
+            except FileExistsError:
+                counter += 1
+                candidate = backups / (
+                    f"{base_name}-{counter:03d}"
+                )
+
+        # --------------------------------------------------------------
+        # TODO R3G:
+        # Persist RESTORING state and preservation directory
+        # before moving any operational database files.
+        # --------------------------------------------------------------
+
+        # --------------------------------------------------------------
+        # Preserve the damaged database and SQLite sidecar files.
+        # --------------------------------------------------------------
+
+        for source in files_to_preserve:
+
+            destination = damaged_dir / source.name
+
+            if _path_exists(destination):
+                raise RestoreError(
+                    "Preservation destination already exists:\n"
+                    f"{destination}"
+                )
+
+            source.rename(destination)
+
+        # --------------------------------------------------------------
+        # Reuse missing database restoration.
+        # --------------------------------------------------------------
+
+        restored_path = restore_missing_database(
+            operational_db_path=operational,
+            restore_dir=directory,
+        )
+
+        return restored_path, damaged_dir
+
+    except (RestoreError, OSError, RuntimeError) as exc:
+
+        preservation_info = ""
+
+        if damaged_dir is not None:
+            preservation_info = (
+                "\n\nDamaged database preservation directory:\n"
+                f"{damaged_dir}\n\n"
+                "Original database files may be located in "
+                "this directory or their original location."
+            )
+
+        raise RestoreError(
+            "Damaged database restoration failed:\n\n"
+            f"{exc}"
+            f"{preservation_info}\n\n"
+            "Do not continue normal OutpostX operation."
+        ) from exc    

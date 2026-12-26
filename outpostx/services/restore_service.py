@@ -1733,3 +1733,108 @@ def restore_existing_database(
             safety_backup_path=safety_backup,
             restore_error=exc,
         ) from exc    
+
+# ----------------------------------------------------------------------
+# Missing operational database restoration
+# ----------------------------------------------------------------------
+
+def restore_missing_database(
+    operational_db_path: Path | str,
+    restore_dir: Path | str,
+) -> Path:
+    """
+    Restore an OutpostX database when the operational
+    database does not exist.
+
+    The pending restore must be valid.
+
+    No pre-restore safety backup is created because
+    there is no existing operational database to protect.
+
+    The selected backup and staged restore are preserved.
+
+    Returns:
+        Path to the restored operational database.
+
+    Raises:
+        RestoreError if restoration cannot be completed
+        or the restored database fails validation.
+    """
+
+    try:
+        operational = Path(operational_db_path).expanduser()
+        directory = Path(restore_dir).expanduser().resolve()
+
+        # --------------------------------------------------------------
+        # Validate the pending restore.
+        # --------------------------------------------------------------
+
+        staged_database = validate_pending_restore(directory)
+
+        # --------------------------------------------------------------
+        # Confirm the operational database does not exist.
+        # --------------------------------------------------------------
+
+        if _path_exists(operational):
+            raise RestoreError(
+                "Operational database already exists:\n"
+                f"{operational}"
+            )
+
+        operational = operational.resolve()
+
+        # --------------------------------------------------------------
+        # Check for residual SQLite sidecar files.
+        # Do not delete or modify these files.
+        # --------------------------------------------------------------
+
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = operational.with_name(
+                operational.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                raise RestoreError(
+                    "Residual SQLite database file exists:\n"
+                    f"{sidecar}\n\n"
+                    "Restoration cannot safely proceed."
+                )
+
+        # --------------------------------------------------------------
+        # TODO R3G:
+        # Persist RESTORING state before recreating
+        # the operational database.
+        # --------------------------------------------------------------
+
+        # --------------------------------------------------------------
+        # Recreate the operational database using the
+        # existing verified database backup mechanism.
+        # --------------------------------------------------------------
+
+        restored_path = backup_database(
+            source_path=staged_database,
+            backup_path=operational,
+        )
+
+        # --------------------------------------------------------------
+        # Validate the restored operational database.
+        # --------------------------------------------------------------
+
+        validate_restore_compatibility(restored_path)
+
+        # --------------------------------------------------------------
+        # TODO R3F:
+        # Perform post-restore processing and final validation.
+        #
+        # TODO R3G:
+        # Record successful restoration before staging cleanup.
+        # --------------------------------------------------------------
+
+        return restored_path
+
+    except (RestoreError, BackupError, OSError, RuntimeError) as exc:
+        raise RestoreError(
+            "Missing database restoration failed:\n\n"
+            f"{exc}\n\n"
+            "Do not continue normal OutpostX operation."
+        ) from exc

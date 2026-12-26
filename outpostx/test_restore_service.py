@@ -50,6 +50,7 @@ from services.restore_service import (
     restore_existing_database,
     RestoreRecoveredError,
     RestoreRecoveryFailedError,
+    restore_missing_database,    
 )
 
 # ----------------------------------------------------------------------
@@ -753,7 +754,8 @@ def run_tests(source: Path) -> None:
         run_lock_handling_tests(reference, test_dir)
         run_successful_recovery_tests(reference, test_dir)
         run_failed_recovery_tests(reference, test_dir)
-        run_exception_regression_tests(reference, test_dir)        
+        run_exception_regression_tests(reference, test_dir)    
+        run_missing_database_tests(reference, test_dir,)        # Run missing operational database restoration tests.
 
 
     # ------------------------------------------------------------------
@@ -7067,6 +7069,230 @@ def run_exception_regression_tests(
         ),
     )
 
+
+# ----------------------------------------------------------------------
+# R3D - Missing operational database restoration tests
+# ----------------------------------------------------------------------
+
+def run_missing_database_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3D - MISSING OPERATIONAL DATABASE RESTORATION")
+    print("=" * 70)
+
+    # Create an isolated test environment.
+
+    working_dir = test_dir / "missing_database_tests"
+    working_dir.mkdir()
+
+    restore_dir = working_dir / "restore"
+    restore_dir.mkdir()
+
+    backup_dir = working_dir / "backup"
+    backup_dir.mkdir()
+
+    operational = working_dir / "outpostx.db"
+
+    source = make_test_copy(
+        reference,
+        working_dir,
+        "selected_backup.db",
+    )
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    # Stage a valid database restore.
+
+    stage_restore(
+        source,
+        operational,
+        restore_dir,
+    )
+
+    # Capture original fingerprints.
+
+    source_hash = file_hash(source)
+    staged_hash = file_hash(staged_database)
+    manifest_hash = file_hash(manifest_path)
+
+    staged_content = database_content_hash(
+        staged_database
+    )
+
+    def staging_unchanged() -> bool:
+        return (
+            source.is_file()
+            and staged_database.is_file()
+            and manifest_path.is_file()
+            and file_hash(source) == source_hash
+            and file_hash(staged_database) == staged_hash
+            and file_hash(manifest_path) == manifest_hash
+        )
+
+    files_before = set(working_dir.rglob("*"))
+
+    # --------------------------------------------------------------
+    # R3D-01: Restore missing operational database
+    # --------------------------------------------------------------
+
+    restored = restore_missing_database(
+        operational,
+        restore_dir,
+    )
+
+    validate_restore_compatibility(restored)
+
+    report(
+        "R3D-01: Missing operational database restored",
+        restored == operational.resolve()
+        and operational.is_file(),
+    )
+
+    # --------------------------------------------------------------
+    # R3D-02: Verify restored database contents
+    # --------------------------------------------------------------
+
+    report(
+        "R3D-02: Restored database contents match staged database",
+        database_content_hash(operational) == staged_content,
+    )
+
+    # --------------------------------------------------------------
+    # R3D-03: Verify source and staging protection
+    # --------------------------------------------------------------
+
+    report(
+        "R3D-03: Selected backup and staged files unchanged",
+        staging_unchanged(),
+    )
+
+    # --------------------------------------------------------------
+    # R3D-04: No unnecessary safety backup
+    # --------------------------------------------------------------
+
+    files_after = set(working_dir.rglob("*"))
+
+    report(
+        "R3D-04: No unnecessary pre-restore safety backup",
+        not any(backup_dir.iterdir())
+        and files_after == files_before | {operational},
+    )
+
+    # --------------------------------------------------------------
+    # R3D-05: Reject existing operational database
+    # --------------------------------------------------------------
+
+    operational_hash = file_hash(operational)
+
+    expect_operation_error(
+        "R3D-05: Reject existing operational database",
+        lambda: restore_missing_database(
+            operational,
+            restore_dir,
+        ),
+        "Operational database already exists",
+    )
+
+    if (
+        not operational.is_file()
+        or file_hash(operational) != operational_hash
+    ):
+        raise RuntimeError(
+            "R3D-05: Existing operational database was modified."
+        )
+
+    # Remove only the disposable test database.
+
+    operational.unlink()
+
+    # --------------------------------------------------------------
+    # R3D-06: Reject missing pending restore
+    # --------------------------------------------------------------
+
+    empty_restore_dir = working_dir / "empty_restore"
+    empty_restore_dir.mkdir()
+
+    expect_operation_error(
+        "R3D-06: Reject missing pending restore",
+        lambda: restore_missing_database(
+            operational,
+            empty_restore_dir,
+        ),
+        "No pending database restore",
+    )
+
+    if operational.exists():
+        raise RuntimeError(
+            "R3D-06: Unexpected operational database created."
+        )
+
+    # --------------------------------------------------------------
+    # R3D-07: Reject residual SQLite sidecar files
+    # --------------------------------------------------------------
+
+    for suffix in ("-wal", "-shm", "-journal"):
+
+        sidecar = operational.with_name(
+            operational.name + suffix
+        )
+
+        sidecar.write_bytes(
+            b"Simulated residual SQLite data"
+        )
+
+        sidecar_hash = file_hash(sidecar)
+
+        expect_operation_error(
+            f"R3D-07: Reject residual SQLite file {suffix}",
+            lambda: restore_missing_database(
+                operational,
+                restore_dir,
+            ),
+            "Residual SQLite database file exists",
+        )
+
+        if (
+            operational.exists()
+            or not sidecar.is_file()
+            or file_hash(sidecar) != sidecar_hash
+        ):
+            raise RuntimeError(
+                f"R3D-07: Residual file protection failed: {suffix}"
+            )
+
+        sidecar.unlink()
+
+    # --------------------------------------------------------------
+    # R3D-08: Simulated database recreation failure
+    # --------------------------------------------------------------
+
+    with patch.object(
+        restore_service,
+        "backup_database",
+        side_effect=BackupError(
+            "Simulated database recreation failure"
+        ),
+    ):
+
+        expect_operation_error(
+            "R3D-08: Simulated database recreation failure",
+            lambda: restore_missing_database(
+                operational,
+                restore_dir,
+            ),
+            "Simulated database recreation failure",
+        )
+
+    if operational.exists() or not staging_unchanged():
+        raise RuntimeError(
+            "R3D-08: Database or staging protection failed."
+        )
+    
 
 # ----------------------------------------------------------------------
 # Program entry point

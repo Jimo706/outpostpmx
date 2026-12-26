@@ -2077,3 +2077,56 @@ def restore_damaged_database(
             f"{preservation_info}\n\n"
             "Do not continue normal OutpostX operation."
         ) from exc    
+
+# ----------------------------------------------------------------------
+# R3F - Post-restore database processing
+# ----------------------------------------------------------------------
+
+def finalize_restored_database(
+    operational_db_path: Path | str,
+) -> None:
+    """
+    Prepare a restored operational database for normal OutpostX use.
+
+    Clear persistent message locks and perform final database
+    compatibility validation.
+
+    Raise RestoreError if post-restore processing fails.
+    """
+
+    try:
+        operational = Path(
+            operational_db_path
+        ).expanduser().resolve()
+
+        # Open the existing database in read/write mode.
+        # Do not allow SQLite to create a missing database.
+
+        uri = operational.as_uri() + "?mode=rw"
+
+        with closing(sqlite3.connect(uri, uri=True)) as connection:
+
+            # Clear stale message locks in a single transaction.
+            # Preserve all other message fields and states.
+
+            with connection:
+                connection.execute(
+                    """
+                    UPDATE messages
+                    SET is_locked = 0
+                    WHERE is_locked = 1
+                    """
+                )
+
+        # Perform final compatibility validation after
+        # the database connection has been closed.
+
+        validate_restore_compatibility(operational)
+
+    except (RestoreError, sqlite3.Error, OSError, RuntimeError) as exc:
+
+        raise RestoreError(
+            "Post-restore database processing failed:\n\n"
+            f"{exc}\n\n"
+            "Do not continue normal OutpostX operation."
+        ) from exc

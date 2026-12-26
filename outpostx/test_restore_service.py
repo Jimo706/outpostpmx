@@ -51,7 +51,8 @@ from services.restore_service import (
     RestoreRecoveredError,
     RestoreRecoveryFailedError,
     restore_missing_database,
-    restore_damaged_database,    
+    restore_damaged_database,
+    finalize_restored_database,
 )
 
 # ----------------------------------------------------------------------
@@ -758,7 +759,7 @@ def run_tests(source: Path) -> None:
         run_exception_regression_tests(reference, test_dir)    
         run_missing_database_tests(reference, test_dir,)        # Run missing operational database restoration tests.
         run_damaged_database_tests(reference, test_dir,)        # Run damaged operational database restoration tests.
-
+        run_post_restore_tests(reference, test_dir)
 
     # ------------------------------------------------------------------
     # R1-23: Original source database file unchanged
@@ -7728,6 +7729,144 @@ def run_damaged_database_tests(
     ):
         raise RuntimeError(
             "R3E-11: Inaccessible database protection failed."
+        )
+
+# ----------------------------------------------------------------------
+# R3F - Post-restore database processing tests
+# ----------------------------------------------------------------------
+
+def run_post_restore_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3F - POST-RESTORE DATABASE PROCESSING")
+    print("=" * 70)
+
+    working_dir = test_dir / "post_restore_tests"
+    working_dir.mkdir()
+
+    restore_dir = working_dir / "restore"
+    restore_dir.mkdir()
+
+    operational = working_dir / "outpostx.db"
+
+    source = make_test_copy(
+        reference,
+        working_dir,
+        "selected_backup.db",
+    )
+
+    # Establish the expected database contents with no locks.
+
+    with closing(sqlite3.connect(source)) as connection:
+        with connection:
+            connection.execute(
+                "UPDATE messages SET is_locked = 0"
+            )
+
+    expected_content = database_content_hash(source)
+
+    # Introduce simulated stale message locks.
+
+    with closing(sqlite3.connect(source)) as connection:
+        with connection:
+            cursor = connection.execute(
+                "UPDATE messages SET is_locked = 1"
+            )
+
+            if cursor.rowcount == 0:
+                raise RuntimeError(
+                    "R3F requires a reference database "
+                    "containing messages."
+                )
+
+    # Stage and restore the database using existing services.
+
+    stage_restore(source, operational, restore_dir)
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    source_hash = file_hash(source)
+    staged_hash = file_hash(staged_database)
+    manifest_hash = file_hash(manifest_path)
+
+    restore_missing_database(operational, restore_dir)
+
+    # R3F-01: Clear stale message locks.
+
+    finalize_restored_database(operational)
+
+    with closing(open_readonly(operational)) as connection:
+        locked_count = connection.execute(
+            "SELECT COUNT(*) FROM messages "
+            "WHERE is_locked = 1"
+        ).fetchone()[0]
+
+    report(
+        "R3F-01: All stale message locks cleared",
+        locked_count == 0,
+    )
+
+    # R3F-02: Verify all other database contents.
+
+    report(
+        "R3F-02: All other database contents unchanged",
+        database_content_hash(operational) == expected_content,
+    )
+
+    # R3F-03: Repeat processing with no remaining locks.
+
+    content_before = database_content_hash(operational)
+
+    finalize_restored_database(operational)
+
+    report(
+        "R3F-03: Finalization with no locks changes no contents",
+        database_content_hash(operational) == content_before,
+    )
+
+    # R3F-04: Verify backup and staging protection.
+
+    report(
+        "R3F-04: Selected backup and staged files unchanged",
+        file_hash(source) == source_hash
+        and file_hash(staged_database) == staged_hash
+        and file_hash(manifest_path) == manifest_hash,
+    )
+
+    # R3F-05: Simulate failure opening the database
+    # for message lock cleanup.
+
+    with patch.object(
+        restore_service.sqlite3,
+        "connect",
+        side_effect=sqlite3.OperationalError(
+            "Simulated message lock cleanup failure"
+        ),
+    ):
+        expect_operation_error(
+            "R3F-05: Message lock cleanup failure rejected",
+            lambda: finalize_restored_database(operational),
+            "Simulated message lock cleanup failure",
+        )
+
+    # R3F-06: Simulate final compatibility validation failure.
+
+    with patch.object(
+        restore_service,
+        "validate_restore_compatibility",
+        side_effect=RestoreError(
+            "Simulated final validation failure"
+        ),
+    ):
+        expect_operation_error(
+            "R3F-06: Final validation failure rejected",
+            lambda: finalize_restored_database(operational),
+            "Simulated final validation failure",
         )
 
 

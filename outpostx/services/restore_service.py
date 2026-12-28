@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import sqlite3
 import tempfile
@@ -31,6 +32,10 @@ from services.backup_service import (
     BackupError,
     backup_database,
     validate_database,
+)
+
+from services.database_maintenance_log import (
+    write_maintenance_log,
 )
 
 
@@ -116,6 +121,28 @@ class RestoreResult:
     damaged_database_dir: Path | None = None
 
 
+# ----------------------------------------------------------------------
+# Database maintenance diagnostic logging
+# ----------------------------------------------------------------------
+
+def _log_restore(
+    logs_dir: Path | str | None,
+    message: str,
+    *,
+    level: int = logging.INFO,
+) -> None:
+    """
+    Write an optional database restoration diagnostic entry.
+
+    Logging must not control restoration or recovery operations.
+    """
+
+    if logs_dir is not None:
+        write_maintenance_log(
+            logs_dir,
+            message,
+            level=level,
+        )
 
 # ----------------------------------------------------------------------
 # Restore staging configuration
@@ -2004,6 +2031,8 @@ def cancel_pending_restore(
 
 def cleanup_pending_restore(
     restore_dir: Path | str,
+    *,
+    logs_dir: Path | str | None = None,
 ) -> None:
     """
     Remove pending restoration files following a completed
@@ -2037,6 +2066,11 @@ def cleanup_pending_restore(
         if state is None:
 
             return
+
+        _log_restore(
+            logs_dir,
+            f"Restoration cleanup requested. Current state: {state}",
+        )
 
         # ----------------------------------------------------------
         # Cleanup is permitted only for terminal states.
@@ -2099,11 +2133,29 @@ def cleanup_pending_restore(
 
         manifest_path.unlink(missing_ok=True)
 
-    except RestoreError:
+        _log_restore(
+            logs_dir,
+            "Restoration staging cleanup completed successfully. "
+            "Backup and recovery files retained.",
+        )
+
+    except RestoreError as exc:
+
+        _log_restore(
+            logs_dir,
+            f"Restoration cleanup failed: {exc}",
+            level=logging.ERROR,
+        )
 
         raise
 
     except (OSError, ValueError, RuntimeError) as exc:
+
+        _log_restore(
+            logs_dir,
+            f"Restoration cleanup failed: {exc}",
+            level=logging.ERROR,
+        )
 
         raise RestoreError(
             "Pending restoration cleanup failed:\n\n"
@@ -2120,6 +2172,8 @@ def restore_existing_database(
     operational_db_path: Path | str,
     restore_dir: Path | str,
     backup_dir: Path | str,
+    *,
+    logs_dir: Path | str | None = None,
 ) -> Path:
     """
     Restore an existing healthy OutpostX operational database
@@ -2200,6 +2254,13 @@ def restore_existing_database(
             backup_dir=backup_dir,
         )
 
+        _log_restore(
+            logs_dir,
+            f"Verified pre-restore safety backup created: "
+            f"{safety_backup}",
+        )
+
+
         # --------------------------------------------------------------
         # Revalidate the pending restore immediately before
         # replacing the operational database.
@@ -2216,6 +2277,11 @@ def restore_existing_database(
         # --------------------------------------------------------------
         # Replace the operational database contents.
         # --------------------------------------------------------------
+
+        _log_restore(
+            logs_dir,
+            "Replacing operational database contents.",
+        )
 
         try:
             _replace_database_contents(
@@ -2241,6 +2307,12 @@ def restore_existing_database(
 
         validate_restore_compatibility(operational)
 
+        _log_restore(
+            logs_dir,
+            "Database replacement and compatibility "
+            "validation completed successfully.",
+        )
+
         # --------------------------------------------------------------
         # TODO R3F:
         # Perform post-restore processing and final validation.
@@ -2252,6 +2324,12 @@ def restore_existing_database(
         return safety_backup
 
     except Exception as exc:
+
+        _log_restore(
+            logs_dir,
+            f"Existing database restoration failed: {exc}",
+            level=logging.ERROR,
+        )
 
         # --------------------------------------------------------------
         # Failure before database replacement.
@@ -2518,6 +2596,8 @@ def restore_damaged_database(
     operational_db_path: Path | str,
     restore_dir: Path | str,
     backup_dir: Path | str,
+    *,
+    logs_dir: Path | str | None = None,
 ) -> tuple[Path, Path]:
     """
     Preserve a damaged operational database and restore
@@ -2618,6 +2698,12 @@ def restore_damaged_database(
         # Preserve the damaged database and SQLite sidecar files.
         # --------------------------------------------------------------
 
+        _log_restore(
+            logs_dir,
+            f"Preserving damaged database files in: {damaged_dir}",
+            level=logging.WARNING,
+        )
+
         for source in files_to_preserve:
 
             destination = damaged_dir / source.name
@@ -2630,6 +2716,11 @@ def restore_damaged_database(
 
             source.rename(destination)
 
+        _log_restore(
+            logs_dir,
+            "Damaged database files successfully preserved.",
+        )
+
         # --------------------------------------------------------------
         # Reuse missing database restoration.
         # --------------------------------------------------------------
@@ -2637,6 +2728,12 @@ def restore_damaged_database(
         restored_path = restore_missing_database(
             operational_db_path=operational,
             restore_dir=directory,
+        )
+
+        _log_restore(
+            logs_dir,
+            f"Operational database successfully recreated: "
+            f"{restored_path}",
         )
 
         return restored_path, damaged_dir
@@ -2722,6 +2819,8 @@ def execute_pending_restore(
     operational_db_path: Path | str,
     restore_dir: Path | str,
     backup_dir: Path | str,
+    *,
+    logs_dir: Path | str | None = None,
 ) -> RestoreResult:
     """
     Execute a previously staged OutpostX database restore.
@@ -2739,6 +2838,31 @@ def execute_pending_restore(
 
     Raise RestoreError if restoration cannot be completed.
     """
+
+    _log_restore(
+        logs_dir,
+        "---------------------------------------------------",
+    )
+
+    _log_restore(
+        logs_dir,
+        "Database restoration execution started.",
+    )
+
+    _log_restore(
+        logs_dir,
+        f"Operational database: {operational_db_path}",
+    )
+
+    _log_restore(
+        logs_dir,
+        f"Restore staging directory: {restore_dir}",
+    )
+
+    _log_restore(
+        logs_dir,
+        f"Backup directory: {backup_dir}",
+    )
 
     operational = Path(
         operational_db_path
@@ -2836,6 +2960,11 @@ def execute_pending_restore(
 
     operational = operational.resolve()
 
+    _log_restore(
+        logs_dir,
+        f"Operational database condition: {database_condition}",
+    )
+
     # --------------------------------------------------------------
     # Persist RESTORING before executing any restoration method.
     # --------------------------------------------------------------
@@ -2843,6 +2972,11 @@ def execute_pending_restore(
     _transition_restore_state(
         directory,
         _RESTORE_STATE_RESTORING,
+    )
+
+    _log_restore(
+        logs_dir,
+        "Restoration state recorded: RESTORING",
     )
 
     # --------------------------------------------------------------
@@ -2853,50 +2987,139 @@ def execute_pending_restore(
         operational_db_path=operational,
     )
 
-    if database_condition == "MISSING":
+    try:
 
-        result.operational_db_path = restore_missing_database(
-            operational_db_path=operational,
-            restore_dir=directory,
+        if database_condition == "MISSING":
+
+            _log_restore(
+                logs_dir,
+                "Recreating missing operational database.",
+            )
+
+            result.operational_db_path = restore_missing_database(
+                operational_db_path=operational,
+                restore_dir=directory,
+            )
+
+        elif database_condition == "DAMAGED":
+
+            (
+                result.operational_db_path,
+                result.damaged_database_dir,
+            ) = restore_damaged_database(
+                operational_db_path=operational,
+                restore_dir=directory,
+                backup_dir=backups,
+                logs_dir=logs_dir,
+            )
+
+        else:
+
+            result.safety_backup_path = restore_existing_database(
+                operational_db_path=operational,
+                restore_dir=directory,
+                backup_dir=backups,
+                logs_dir=logs_dir,
+            )
+
+        _log_restore(
+            logs_dir,
+            "Database restoration method completed.",
         )
 
-    elif database_condition == "DAMAGED":
+        # ----------------------------------------------------------
+        # Perform common post-restore processing and final validation.
+        # ----------------------------------------------------------
 
-        (
-            result.operational_db_path,
-            result.damaged_database_dir,
-        ) = restore_damaged_database(
-            operational_db_path=operational,
-            restore_dir=directory,
-            backup_dir=backups,
+        _log_restore(
+            logs_dir,
+            "Starting post-restore processing and final validation.",
         )
 
-    else:
-
-        result.safety_backup_path = restore_existing_database(
-            operational_db_path=operational,
-            restore_dir=directory,
-            backup_dir=backups,
+        finalize_restored_database(
+            result.operational_db_path
         )
 
-    # --------------------------------------------------------------
-    # Perform common post-restore processing and final validation.
-    # --------------------------------------------------------------
+        _log_restore(
+            logs_dir,
+            "Post-restore processing and final validation completed.",
+        )
 
-    finalize_restored_database(
-        result.operational_db_path
-    )
+        # ----------------------------------------------------------
+        # Persist successful restoration.
+        # ----------------------------------------------------------
 
-    # --------------------------------------------------------------
-    # Persist successful restoration.
-    # --------------------------------------------------------------
+        _transition_restore_state(
+            directory,
+            _RESTORE_STATE_COMPLETED,
+        )
 
-    _transition_restore_state(
-        directory,
-        _RESTORE_STATE_COMPLETED,
-    )
+        _log_restore(
+            logs_dir,
+            "Restoration state recorded: COMPLETED",
+        )
 
-    return result
+        _log_restore(
+            logs_dir,
+            "Database restoration successfully completed.",
+        )
+
+        return result
+
+    except RestoreRecoveredError as exc:
+
+        _log_restore(
+            logs_dir,
+            "Database restoration failed, but the original "
+            "operational database was successfully recovered "
+            "and validated.",
+            level=logging.WARNING,
+        )
+
+        _log_restore(
+            logs_dir,
+            f"Safety backup retained: {exc.safety_backup_path}",
+        )
+
+        _log_restore(
+            logs_dir,
+            str(exc),
+            level=logging.WARNING,
+        )
+
+        raise
+
+    except RestoreRecoveryFailedError as exc:
+
+        _log_restore(
+            logs_dir,
+            "Database restoration and automatic recovery failed.",
+            level=logging.ERROR,
+        )
+
+        if exc.safety_backup_path is not None:
+            _log_restore(
+                logs_dir,
+                f"Safety backup location: {exc.safety_backup_path}",
+            )
+
+        _log_restore(
+            logs_dir,
+            str(exc),
+            level=logging.ERROR,
+        )
+
+        raise
+
+    except Exception as exc:
+
+        _log_restore(
+            logs_dir,
+            f"Database restoration could not be completed: {exc}",
+            level=logging.ERROR,
+        )
+
+        raise
 
 # ----------------------------------------------------------------------
 # R3G-4D - Controlled acceptance of the current operational database
@@ -2905,6 +3128,8 @@ def execute_pending_restore(
 def accept_current_database(
     operational_db_path: Path | str,
     restore_dir: Path | str,
+    *,
+    logs_dir: Path | str | None = None,
 ) -> Path:
     """
     Accept the current operational database following an
@@ -2929,6 +3154,12 @@ def accept_current_database(
 
     Raise RestoreError if acceptance cannot be completed.
     """
+
+    _log_restore(
+        logs_dir,
+        f"Current database acceptance requested: "
+        f"{operational_db_path}",
+    )
 
     try:
 
@@ -2999,12 +3230,23 @@ def accept_current_database(
 
         validate_restore_compatibility(operational)
 
+        _log_restore(
+            logs_dir,
+            "Current operational database passed "
+            "compatibility validation.",
+        )
+
         # ----------------------------------------------------------
         # Reuse existing post-restore processing and
         # final database validation.
         # ----------------------------------------------------------
 
         finalize_restored_database(operational)
+
+        _log_restore(
+            logs_dir,
+            "Post-restore processing and final validation completed.",
+        )
 
         # ----------------------------------------------------------
         # Persist explicit acceptance.
@@ -3015,9 +3257,26 @@ def accept_current_database(
             _RESTORE_STATE_ACCEPTED,
         )
 
+        _log_restore(
+            logs_dir,
+            "Restoration state recorded: ACCEPTED",
+        )
+
+        _log_restore(
+            logs_dir,
+            "Current operational database successfully accepted. "
+            "No additional database replacement performed.",
+        )
+
         return operational
 
     except (RestoreError, OSError, RuntimeError) as exc:
+
+        _log_restore(
+            logs_dir,
+            f"Current database acceptance failed: {exc}",
+            level=logging.ERROR,
+        )
 
         raise RestoreError(
             "Current database acceptance failed:\n\n"

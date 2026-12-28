@@ -53,6 +53,11 @@ from services.restore_service import (
     restore_missing_database,
     restore_damaged_database,
     finalize_restored_database,
+    RestoreResult,
+    execute_pending_restore,
+    inspect_pending_restore,
+    accept_current_database,
+    cleanup_pending_restore,
 )
 
 # ----------------------------------------------------------------------
@@ -760,6 +765,11 @@ def run_tests(source: Path) -> None:
         run_missing_database_tests(reference, test_dir,)        # Run missing operational database restoration tests.
         run_damaged_database_tests(reference, test_dir,)        # Run damaged operational database restoration tests.
         run_post_restore_tests(reference, test_dir)
+        run_restore_state_tests(reference, test_dir)
+        run_restore_coordinator_tests(reference, test_dir)
+        run_restore_acceptance_tests(reference, test_dir)
+        run_restore_cleanup_tests(reference, test_dir)        
+
 
     # ------------------------------------------------------------------
     # R1-23: Original source database file unchanged
@@ -898,6 +908,7 @@ def run_staging_tests(
 
     required_fields = {
         "format_version",
+        "state",
         "staged_at",
         "source_file",
         "database_file",
@@ -908,7 +919,8 @@ def run_staging_tests(
     report(
         "R2-06: Pending restore manifest contents correct",
         required_fields.issubset(manifest)
-        and manifest["format_version"] == 1
+        and manifest["format_version"] == 2
+        and manifest["state"] == "STAGED"
         and manifest["source_file"] == str(source.resolve())
         and manifest["database_file"] == "pending_restore.db"
         and manifest["database_size"]
@@ -1106,9 +1118,10 @@ def run_manifest_tests(
     # --------------------------------------------------------------
 
     def fresh_stage() -> None:
-        """Cancel previous staging and create a fresh restore."""
+        """Reset disposable test staging and create a fresh restore."""
 
-        cancel_pending_restore(restore_dir)
+        staged_database.unlink(missing_ok=True)
+        manifest_path.unlink(missing_ok=True)
 
         stage_restore(
             source,
@@ -1446,7 +1459,7 @@ def run_manifest_tests(
     )
 
     # ------------------------------------------------------------------
-    # R2-33: Cancel invalid pending restore
+    # R2-33: Reject cancellation of an unreadable manifest
     # ------------------------------------------------------------------
 
     fresh_stage()
@@ -1456,15 +1469,31 @@ def run_manifest_tests(
         encoding="utf-8",
     )
 
-    cancel_pending_restore(restore_dir)
+    original_manifest = manifest_path.read_bytes()
+    original_staged_hash = file_hash(staged_database)
+
+    cancellation_rejected = False
+
+    try:
+        cancel_pending_restore(restore_dir)
+
+    except RestoreError as exc:
+
+        print(f"      {exc}")
+
+        cancellation_rejected = True
 
     report(
-        "R2-33: Invalid pending restore successfully cancelled",
-        staging_is_empty(),
+        "R2-33: Invalid manifest cancellation rejected",
+        cancellation_rejected
+        and manifest_path.is_file()
+        and staged_database.is_file()
+        and manifest_path.read_bytes() == original_manifest
+        and file_hash(staged_database) == original_staged_hash,
     )
 
     # ------------------------------------------------------------------
-    # R2-34: Cancel incomplete pending restore
+    # R2-34: Cancellation of incomplete staging
     # ------------------------------------------------------------------
 
     # Test database-only staging.
@@ -1473,11 +1502,28 @@ def run_manifest_tests(
 
     manifest_path.unlink()
 
-    cancel_pending_restore(restore_dir)
+    original_staged_hash = file_hash(staged_database)
 
-    database_only_cancelled = staging_is_empty()
+    database_only_rejected = False
 
-    # Test manifest-only staging.
+    try:
+        cancel_pending_restore(restore_dir)
+
+    except RestoreError as exc:
+
+        print(f"      {exc}")
+
+        database_only_rejected = (
+            "control record is missing" in str(exc)
+        )
+
+    database_only_preserved = (
+        not manifest_path.exists()
+        and staged_database.is_file()
+        and file_hash(staged_database) == original_staged_hash
+    )
+
+    # Test STAGED manifest-only staging.
 
     fresh_stage()
 
@@ -1488,8 +1534,9 @@ def run_manifest_tests(
     manifest_only_cancelled = staging_is_empty()
 
     report(
-        "R2-34: Both incomplete staging conditions cancelled",
-        database_only_cancelled
+        "R2-34: Incomplete staging cancellation protection",
+        database_only_rejected
+        and database_only_preserved
         and manifest_only_cancelled,
     )
 
@@ -1950,15 +1997,18 @@ def run_staging_failure_tests(
                 in str(exc)
             )
 
-    # The manifest should have been removed FIRST.
-    # The staged database should remain intact.
+    # Both files should remain intact because the staged
+    # database could not be removed.
 
     incomplete_state_ok = (
-        not manifest_path.exists()
-        and not has_pending_restore(restore_dir)
+        manifest_path.is_file()
+        and has_pending_restore(restore_dir)
         and staged_database.is_file()
         and file_hash(staged_database)
             == staged_hash_before_cancel
+        and json.loads(
+            manifest_path.read_text(encoding="utf-8")
+        )["state"] == "STAGED"
     )
 
     # With the simulated failure removed, retry cancellation.
@@ -7868,6 +7918,2290 @@ def run_post_restore_tests(
             lambda: finalize_restored_database(operational),
             "Simulated final validation failure",
         )
+
+
+# ----------------------------------------------------------------------
+# R3G-2C - Persistent restore state management tests
+# ----------------------------------------------------------------------
+
+def run_restore_state_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3G-2C - PERSISTENT RESTORE STATE MANAGEMENT")
+    print("=" * 70)
+
+    # Establish an isolated test environment.
+
+    working_dir = test_dir / "restore_state_tests"
+    working_dir.mkdir()
+
+    restore_dir = working_dir / "restore"
+    restore_dir.mkdir()
+
+    operational = make_test_copy(
+        reference,
+        working_dir,
+        "operational.db",
+    )
+
+    source = make_test_copy(
+        reference,
+        working_dir,
+        "selected_backup.db",
+    )
+
+    stage_restore(source, operational, restore_dir)
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    source_hash = file_hash(source)
+    operational_hash = file_hash(operational)
+    staged_hash = file_hash(staged_database)
+    reference_hash = file_hash(reference)
+
+    original_manifest_bytes = manifest_path.read_bytes()
+
+    # --------------------------------------------------------------
+    # Local test helpers
+    # --------------------------------------------------------------
+
+    def read_manifest() -> dict:
+
+        return json.loads(
+            manifest_path.read_text(encoding="utf-8")
+        )
+
+    def write_manifest(manifest: dict) -> None:
+
+        manifest_path.write_text(
+            json.dumps(manifest, indent=4) + "\n",
+            encoding="utf-8",
+        )
+
+    def transition(new_state: str) -> None:
+
+        restore_service._transition_restore_state(
+            restore_dir,
+            new_state,
+        )
+
+    def rejected_without_change(
+        new_state: str,
+        expected_text: str,
+    ) -> bool:
+
+        before = manifest_path.read_bytes()
+
+        try:
+            transition(new_state)
+
+        except RestoreError as exc:
+
+            print(f"      {exc}")
+
+            return (
+                expected_text.lower() in str(exc).lower()
+                and manifest_path.read_bytes() == before
+            )
+
+        except Exception as exc:
+
+            print(f"      Unexpected exception: {exc}")
+            return False
+
+        else:
+
+            print("      Transition unexpectedly succeeded.")
+            return False
+
+    original_manifest = read_manifest()
+
+    # --------------------------------------------------------------
+    # R3G-01: Missing manifest state
+    # --------------------------------------------------------------
+
+    manifest = original_manifest.copy()
+    del manifest["state"]
+
+    write_manifest(manifest)
+
+    expect_operation_error(
+        "R3G-01: Missing manifest state rejected",
+        lambda: validate_pending_restore(restore_dir),
+        "Missing fields: state",
+    )
+
+    manifest_path.write_bytes(original_manifest_bytes)
+
+    # --------------------------------------------------------------
+    # R3G-02: Invalid manifest state
+    # --------------------------------------------------------------
+
+    manifest = original_manifest.copy()
+    manifest["state"] = "UNKNOWN"
+
+    write_manifest(manifest)
+
+    expect_operation_error(
+        "R3G-02: Invalid manifest state rejected",
+        lambda: validate_pending_restore(restore_dir),
+        "Invalid pending restore state",
+    )
+
+    manifest_path.write_bytes(original_manifest_bytes)
+
+    # --------------------------------------------------------------
+    # R3G-05: Prohibited transitions from STAGED
+    # --------------------------------------------------------------
+
+    rejected_results = []
+
+    for new_state in (
+        "STAGED",
+        "COMPLETED",
+        "UNKNOWN",
+    ):
+
+        expected_text = (
+            "Invalid requested restore state"
+            if new_state == "UNKNOWN"
+            else "Invalid pending restore state transition"
+        )
+
+        rejected_results.append(
+            rejected_without_change(
+                new_state,
+                expected_text,
+            )
+        )
+
+    rejected_results.append(
+        rejected_without_change(
+            "ACCEPTED",
+            "Only an interrupted database restoration",
+        )
+    )
+
+    # --------------------------------------------------------------
+    # R3G-06: Simulated manifest synchronization failure
+    # --------------------------------------------------------------
+
+    before = manifest_path.read_bytes()
+    files_before = set(restore_dir.iterdir())
+
+    with patch.object(
+        restore_service.os,
+        "fsync",
+        side_effect=OSError(
+            "Simulated state synchronization failure"
+        ),
+    ):
+
+        sync_rejected = rejected_without_change(
+            "RESTORING",
+            "Simulated state synchronization failure",
+        )
+
+    report(
+        "R3G-06: Synchronization failure preserves manifest",
+        sync_rejected
+        and manifest_path.read_bytes() == before
+        and set(restore_dir.iterdir()) == files_before
+        and read_manifest()["state"] == "STAGED",
+    )
+
+    # --------------------------------------------------------------
+    # R3G-07: Simulated manifest replacement failure
+    # --------------------------------------------------------------
+
+    before = manifest_path.read_bytes()
+    files_before = set(restore_dir.iterdir())
+
+    with patch.object(
+        restore_service.os,
+        "replace",
+        side_effect=OSError(
+            "Simulated state replacement failure"
+        ),
+    ):
+
+        replace_rejected = rejected_without_change(
+            "RESTORING",
+            "Simulated state replacement failure",
+        )
+
+    report(
+        "R3G-07: Replacement failure preserves manifest",
+        replace_rejected
+        and manifest_path.read_bytes() == before
+        and set(restore_dir.iterdir()) == files_before
+        and read_manifest()["state"] == "STAGED",
+    )
+
+    # --------------------------------------------------------------
+    # R3G-03: STAGED -> RESTORING
+    # --------------------------------------------------------------
+
+    transition("RESTORING")
+
+    restoring_manifest = read_manifest()
+
+    report(
+        "R3G-03: STAGED -> RESTORING successful",
+        restoring_manifest["state"] == "RESTORING"
+        and validate_pending_restore(restore_dir)
+            == staged_database,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-05: Prohibited transitions from RESTORING
+    # --------------------------------------------------------------
+
+    for new_state in (
+        "STAGED",
+        "RESTORING",
+    ):
+
+        rejected_results.append(
+            rejected_without_change(
+                new_state,
+                "Invalid pending restore state transition",
+            )
+        )
+
+    # --------------------------------------------------------------
+    # R3G-04: RESTORING -> COMPLETED
+    # --------------------------------------------------------------
+
+    transition("COMPLETED")
+
+    completed_manifest = read_manifest()
+
+    report(
+        "R3G-04: RESTORING -> COMPLETED successful",
+        completed_manifest["state"] == "COMPLETED"
+        and validate_pending_restore(restore_dir)
+            == staged_database,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-05: Prohibited transitions from COMPLETED
+    # --------------------------------------------------------------
+
+    for new_state in (
+        "STAGED",
+        "RESTORING",
+        "COMPLETED",
+    ):
+
+        rejected_results.append(
+            rejected_without_change(
+                new_state,
+                "Invalid pending restore state transition",
+            )
+        )
+
+    rejected_results.append(
+        rejected_without_change(
+            "ACCEPTED",
+            "Only an interrupted database restoration",
+        )
+    )
+
+    report(
+        "R3G-05: All prohibited state transitions rejected",
+        len(rejected_results) == 10
+        and all(rejected_results),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-08: Manifest metadata and database protection
+    # --------------------------------------------------------------
+
+    expected_restoring = original_manifest.copy()
+    expected_restoring["state"] = "RESTORING"
+
+    expected_completed = original_manifest.copy()
+    expected_completed["state"] = "COMPLETED"
+
+    report(
+        "R3G-08: Manifest metadata and databases protected",
+        restoring_manifest == expected_restoring
+        and completed_manifest == expected_completed
+        and read_manifest() == expected_completed
+        and file_hash(source) == source_hash
+        and file_hash(operational) == operational_hash
+        and file_hash(staged_database) == staged_hash
+        and file_hash(reference) == reference_hash
+        and set(restore_dir.iterdir()) == {
+            staged_database,
+            manifest_path,
+        },
+    )
+
+# ----------------------------------------------------------------------
+# R3G-3C - Restore coordinator tests
+# ----------------------------------------------------------------------
+
+def run_restore_coordinator_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3G-3C - RESTORE COORDINATOR")
+    print("=" * 70)
+
+    working_dir = test_dir / "restore_coordinator_tests"
+    working_dir.mkdir()
+
+    # --------------------------------------------------------------
+    # Common test helpers.
+    # --------------------------------------------------------------
+
+    def prepare_case(name: str):
+
+        case_dir = working_dir / name
+        case_dir.mkdir()
+
+        restore_dir = case_dir / "restore"
+        restore_dir.mkdir()
+
+        backup_dir = case_dir / "backup"
+        backup_dir.mkdir()
+
+        operational = make_test_copy(
+            reference,
+            case_dir,
+            "operational.db",
+        )
+
+        source = make_test_copy(
+            reference,
+            case_dir,
+            "selected_backup.db",
+        )
+
+        # Establish distinguishable operational and backup
+        # database contents.
+
+        with closing(sqlite3.connect(source)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE messages SET is_locked = 0"
+                )
+
+        expected_hash = database_content_hash(source)
+
+        with closing(sqlite3.connect(source)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE messages SET is_locked = 1"
+                )
+
+        with closing(sqlite3.connect(operational)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE messages SET is_locked = 0"
+                )
+                conn.execute(
+                    """
+                    UPDATE messages
+                    SET subject = 'Original operational message'
+                    """
+                )
+
+        stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+        return (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+            expected_hash,
+        )
+
+    def read_state(restore_dir: Path) -> str:
+
+        manifest_path = (
+            restore_dir / "pending_restore.json"
+        )
+
+        manifest = json.loads(
+            manifest_path.read_text(encoding="utf-8")
+        )
+
+        return manifest["state"]
+
+    def execute(case):
+
+        operational, _, restore_dir, backup_dir, _ = case
+
+        return execute_pending_restore(
+            operational_db_path=operational,
+            restore_dir=restore_dir,
+            backup_dir=backup_dir,
+        )
+
+    def staging_retained(restore_dir: Path) -> bool:
+
+        return (
+            (restore_dir / "pending_restore.db").is_file()
+            and
+            (restore_dir / "pending_restore.json").is_file()
+        )
+
+    # --------------------------------------------------------------
+    # R3G-09 through R3G-11:
+    # Successful restoration through all three paths.
+    # --------------------------------------------------------------
+
+    success_cases = (
+        (
+            "R3G-09",
+            "HEALTHY",
+            "restore_existing_database",
+        ),
+        (
+            "R3G-10",
+            "MISSING",
+            "restore_missing_database",
+        ),
+        (
+            "R3G-11",
+            "DAMAGED",
+            "restore_damaged_database",
+        ),
+    )
+
+    for test_id, condition, function_name in success_cases:
+
+        case = prepare_case(test_id)
+
+        (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+            expected_hash,
+        ) = case
+
+        original_hash = database_content_hash(operational)
+
+        damaged_bytes = b"Simulated damaged database"
+
+        if condition == "MISSING":
+            operational.unlink()
+
+        elif condition == "DAMAGED":
+            operational.write_bytes(damaged_bytes)
+
+        source_hash = file_hash(source)
+
+        staged_hash = file_hash(
+            restore_dir / "pending_restore.db"
+        )
+
+        observed_states = []
+
+        original_restore = getattr(
+            restore_service,
+            function_name,
+        )
+
+        original_finalize = (
+            restore_service.finalize_restored_database
+        )
+
+        def observed_restore(*args, **kwargs):
+
+            observed_states.append(
+                read_state(restore_dir)
+            )
+
+            return original_restore(*args, **kwargs)
+
+        def observed_finalize(*args, **kwargs):
+
+            observed_states.append(
+                read_state(restore_dir)
+            )
+
+            return original_finalize(*args, **kwargs)
+
+        with patch.object(
+            restore_service,
+            function_name,
+            side_effect=observed_restore,
+        ) as restore_mock:
+
+            with patch.object(
+                restore_service,
+                "finalize_restored_database",
+                side_effect=observed_finalize,
+            ) as finalize_mock:
+
+                result = execute(case)
+
+        recovery_ok = False
+
+        if condition == "HEALTHY":
+
+            recovery_ok = (
+                result.safety_backup_path is not None
+                and result.safety_backup_path.is_file()
+                and database_content_hash(
+                    result.safety_backup_path
+                ) == original_hash
+                and result.damaged_database_dir is None
+            )
+
+        elif condition == "MISSING":
+
+            recovery_ok = (
+                result.safety_backup_path is None
+                and result.damaged_database_dir is None
+                and not any(backup_dir.iterdir())
+            )
+
+        elif condition == "DAMAGED":
+
+            recovery_ok = (
+                result.safety_backup_path is None
+                and result.damaged_database_dir is not None
+                and (
+                    result.damaged_database_dir
+                    / operational.name
+                ).read_bytes() == damaged_bytes
+            )
+
+        report(
+            f"{test_id}: Successful {condition} database restore",
+            isinstance(result, RestoreResult)
+            and result.operational_db_path == operational.resolve()
+            and restore_mock.call_count == 1
+            and finalize_mock.call_count == 1
+            and observed_states == [
+                "RESTORING",
+                "RESTORING",
+            ]
+            and read_state(restore_dir) == "COMPLETED"
+            and database_content_hash(
+                operational
+            ) == expected_hash
+            and staging_retained(restore_dir)
+            and file_hash(source) == source_hash
+            and file_hash(
+                restore_dir / "pending_restore.db"
+            ) == staged_hash
+            and recovery_ok,
+        )
+
+    # --------------------------------------------------------------
+    # R3G-12: Invalid pending restore.
+    # --------------------------------------------------------------
+
+    case = prepare_case("R3G-12")
+
+    operational, _, restore_dir, backup_dir, _ = case
+
+    original_hash = file_hash(operational)
+
+    (restore_dir / "pending_restore.db").unlink()
+
+    expect_operation_error(
+        "R3G-12: Invalid pending restore rejected",
+        lambda: execute(case),
+        "pending restore database is missing",
+    )
+
+    assert file_hash(operational) == original_hash
+    assert read_state(restore_dir) == "STAGED"
+    assert not any(backup_dir.iterdir())
+
+    # --------------------------------------------------------------
+    # R3G-13: Healthy but incompatible operational database.
+    # --------------------------------------------------------------
+
+    case = prepare_case("R3G-13")
+
+    operational, _, restore_dir, backup_dir, _ = case
+
+    operational.unlink()
+
+    with closing(sqlite3.connect(operational)) as conn:
+        with conn:
+            conn.execute(
+                "CREATE TABLE unrelated (id INTEGER)"
+            )
+
+    original_hash = file_hash(operational)
+
+    expect_operation_error(
+        "R3G-13: Incompatible operational database rejected",
+        lambda: execute(case),
+        "File is not a recognized OutpostX database",
+    )
+
+    assert file_hash(operational) == original_hash
+    assert read_state(restore_dir) == "STAGED"
+    assert not any(backup_dir.iterdir())
+
+    # --------------------------------------------------------------
+    # R3G-14: Failure to persist RESTORING.
+    # --------------------------------------------------------------
+
+    case = prepare_case("R3G-14")
+
+    operational, _, restore_dir, backup_dir, _ = case
+
+    original_hash = file_hash(operational)
+
+    with patch.object(
+        restore_service.os,
+        "replace",
+        side_effect=OSError(
+            "Simulated RESTORING publication failure"
+        ),
+    ):
+
+        expect_operation_error(
+            "R3G-14: RESTORING publication failure stops restore",
+            lambda: execute(case),
+            "Simulated RESTORING publication failure",
+        )
+
+    assert file_hash(operational) == original_hash
+    assert read_state(restore_dir) == "STAGED"
+    assert not any(backup_dir.iterdir())
+
+    # --------------------------------------------------------------
+    # R3G-15 and R3G-16:
+    # Verify propagation of existing recovery exceptions.
+    # --------------------------------------------------------------
+
+    for recovery_succeeds in (True, False):
+
+        test_id = (
+            "R3G-15"
+            if recovery_succeeds
+            else "R3G-16"
+        )
+
+        case = prepare_case(test_id)
+
+        (
+            operational,
+            _,
+            restore_dir,
+            backup_dir,
+            _,
+        ) = case
+
+        original_hash = database_content_hash(operational)
+
+        original_replace = (
+            restore_service._replace_database_contents
+        )
+
+        replacement_calls = 0
+
+        def simulated_replace(*args, **kwargs):
+
+            nonlocal replacement_calls
+
+            replacement_calls += 1
+
+            if replacement_calls == 1:
+
+                # Perform the replacement, then simulate
+                # a failure requiring automatic recovery.
+
+                original_replace(*args, **kwargs)
+
+                raise DatabaseReplacementError(
+                    "Simulated restoration failure",
+                    replacement_started=True,
+                )
+
+            if not recovery_succeeds:
+
+                raise DatabaseReplacementError(
+                    "Simulated automatic recovery failure",
+                    replacement_started=True,
+                )
+
+            return original_replace(*args, **kwargs)
+
+        expected_exception = (
+            RestoreRecoveredError
+            if recovery_succeeds
+            else RestoreRecoveryFailedError
+        )
+
+        correct_exception = False
+        recovery_files_ok = False
+
+        with patch.object(
+            restore_service,
+            "_replace_database_contents",
+            side_effect=simulated_replace,
+        ):
+
+            with patch.object(
+                restore_service,
+                "finalize_restored_database",
+            ) as finalize_mock:
+
+                try:
+                    execute(case)
+
+                except expected_exception as exc:
+
+                    print(f"      {exc}")
+
+                    correct_exception = True
+
+                    recovery_files_ok = (
+                        exc.safety_backup_path is not None
+                        and exc.safety_backup_path.is_file()
+                        and database_content_hash(
+                            exc.safety_backup_path
+                        ) == original_hash
+                    )
+
+                except Exception as exc:
+
+                    print(
+                        f"      Unexpected exception: {exc}"
+                    )
+
+        original_recovered = (
+            not recovery_succeeds
+            or database_content_hash(
+                operational
+            ) == original_hash
+        )
+
+        report(
+            f"{test_id}: Recovery exception propagated",
+            correct_exception
+            and recovery_files_ok
+            and original_recovered
+            and replacement_calls == 2
+            and finalize_mock.call_count == 0
+            and read_state(restore_dir) == "RESTORING"
+            and staging_retained(restore_dir),
+        )
+
+    # --------------------------------------------------------------
+    # R3G-17: Post-restore processing failure.
+    # --------------------------------------------------------------
+
+    case = prepare_case("R3G-17")
+
+    operational, _, restore_dir, backup_dir, _ = case
+
+    with patch.object(
+        restore_service,
+        "finalize_restored_database",
+        side_effect=RestoreError(
+            "Simulated post-restore processing failure"
+        ),
+    ):
+
+        expect_operation_error(
+            "R3G-17: Post-restore failure stops coordinator",
+            lambda: execute(case),
+            "Simulated post-restore processing failure",
+        )
+
+    assert read_state(restore_dir) == "RESTORING"
+    assert staging_retained(restore_dir)
+    assert len(list(backup_dir.glob("*.db"))) == 1
+
+    # --------------------------------------------------------------
+    # R3G-18: Failure to persist COMPLETED.
+    # --------------------------------------------------------------
+
+    case = prepare_case("R3G-18")
+
+    (
+        operational,
+        _,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = case
+
+    original_write_manifest = (
+        restore_service._write_pending_manifest
+    )
+
+    def simulated_write_manifest(
+        manifest_path,
+        manifest,
+        **kwargs,
+    ):
+
+        if manifest["state"] == "COMPLETED":
+
+            raise OSError(
+                "Simulated COMPLETED publication failure"
+            )
+
+        return original_write_manifest(
+            manifest_path,
+            manifest,
+            **kwargs,
+        )
+
+    with patch.object(
+        restore_service,
+        "_write_pending_manifest",
+        side_effect=simulated_write_manifest,
+    ):
+
+        expect_operation_error(
+            "R3G-18: COMPLETED publication failure stops coordinator",
+            lambda: execute(case),
+            "Simulated COMPLETED publication failure",
+        )
+
+    assert read_state(restore_dir) == "RESTORING"
+    assert staging_retained(restore_dir)
+    assert len(list(backup_dir.glob("*.db"))) == 1
+    assert database_content_hash(operational) == expected_hash
+
+    # --------------------------------------------------------------
+    # R3G-19: Prevent unintended repeated restoration.
+    # --------------------------------------------------------------
+
+    repeated_restore_results = []
+
+    for state in ("RESTORING", "COMPLETED"):
+
+        case = prepare_case(
+            f"R3G-19-{state}"
+        )
+
+        operational, _, restore_dir, backup_dir, _ = case
+
+        restore_service._transition_restore_state(
+            restore_dir,
+            "RESTORING",
+        )
+
+        if state == "COMPLETED":
+
+            restore_service._transition_restore_state(
+                restore_dir,
+                "COMPLETED",
+            )
+
+        original_hash = file_hash(operational)
+
+        rejected = False
+
+        with patch.object(
+            restore_service,
+            "restore_existing_database",
+        ) as restore_mock:
+
+            with patch.object(
+                restore_service,
+                "finalize_restored_database",
+            ) as finalize_mock:
+
+                try:
+                    execute(case)
+
+                except RestoreError as exc:
+
+                    print(f"      {exc}")
+
+                    if state == "RESTORING":
+
+                        rejected = (
+                            "was not confirmed complete"
+                            in str(exc)
+                        )
+
+                    else:
+
+                        rejected = (
+                            "already completed"
+                            in str(exc)
+                        )
+
+        repeated_restore_results.append(
+            rejected
+            and restore_mock.call_count == 0
+            and finalize_mock.call_count == 0
+            and read_state(restore_dir) == state
+            and file_hash(operational) == original_hash
+            and not any(backup_dir.iterdir())
+            and staging_retained(restore_dir)
+        )
+
+    report(
+        "R3G-19: Repeated restoration prevented",
+        len(repeated_restore_results) == 2
+        and all(repeated_restore_results),
+    )
+
+
+# ----------------------------------------------------------------------
+# R3G-4E - Interruption detection and controlled acceptance tests
+# ----------------------------------------------------------------------
+
+def run_restore_acceptance_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3G-4E - INTERRUPTION AND CONTROLLED ACCEPTANCE")
+    print("=" * 70)
+
+    working_dir = test_dir / "restore_acceptance_tests"
+    working_dir.mkdir()
+
+    reference_hash = file_hash(reference)
+
+    # --------------------------------------------------------------
+    # Common test helpers
+    # --------------------------------------------------------------
+
+    def prepare_case(
+        name: str,
+        interrupted: bool = False,
+    ):
+
+        case_dir = working_dir / name
+        case_dir.mkdir()
+
+        restore_dir = case_dir / "restore"
+        restore_dir.mkdir()
+
+        backup_dir = case_dir / "backup"
+        backup_dir.mkdir()
+
+        operational = make_test_copy(
+            reference,
+            case_dir,
+            "operational.db",
+        )
+
+        source = make_test_copy(
+            reference,
+            case_dir,
+            "selected_backup.db",
+        )
+
+        # Establish operational contents that are distinguishable
+        # from the selected restoration database.
+
+        with closing(sqlite3.connect(operational)) as conn:
+            with conn:
+                conn.execute(
+                    """
+                    UPDATE messages
+                    SET subject = 'Current operational message',
+                        is_locked = 0
+                    """
+                )
+
+        expected_hash = database_content_hash(operational)
+
+        with closing(sqlite3.connect(operational)) as conn:
+            with conn:
+                conn.execute(
+                    "UPDATE messages SET is_locked = 1"
+                )
+
+        stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+        if interrupted:
+
+            restore_service._transition_restore_state(
+                restore_dir,
+                "RESTORING",
+            )
+
+        return (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+            expected_hash,
+        )
+
+    def read_manifest(restore_dir: Path) -> dict:
+
+        return json.loads(
+            (restore_dir / "pending_restore.json").read_text(
+                encoding="utf-8"
+            )
+        )
+
+    def rejected(operation, expected_text: str) -> bool:
+
+        try:
+
+            operation()
+
+        except RestoreError as exc:
+
+            print(f"      {exc}")
+
+            return expected_text.lower() in str(exc).lower()
+
+        except Exception as exc:
+
+            print(f"      Unexpected exception: {exc}")
+            return False
+
+        else:
+
+            print("      Operation unexpectedly succeeded.")
+            return False
+
+    def acceptance_successful(
+        name: str,
+        staged_condition: str,
+    ) -> bool:
+
+        (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+            expected_hash,
+        ) = prepare_case(name, interrupted=True)
+
+        staged_database = restore_dir / "pending_restore.db"
+        manifest_path = restore_dir / "pending_restore.json"
+
+        source_hash = file_hash(source)
+
+        # Simulate the requested staged database condition.
+
+        if staged_condition == "MISSING":
+
+            staged_database.unlink()
+
+        elif staged_condition == "DAMAGED":
+
+            staged_database.write_bytes(
+                b"Simulated damaged staged database"
+            )
+
+        staged_exists = staged_database.exists()
+
+        staged_hash = (
+            file_hash(staged_database)
+            if staged_exists
+            else None
+        )
+
+        expected_manifest = read_manifest(restore_dir)
+        expected_manifest["state"] = "ACCEPTED"
+
+        accepted_path = accept_current_database(
+            operational,
+            restore_dir,
+        )
+
+        return (
+            accepted_path == operational.resolve()
+            and inspect_pending_restore(restore_dir)
+                == "ACCEPTED"
+            and read_manifest(restore_dir)
+                == expected_manifest
+            and database_content_hash(operational)
+                == expected_hash
+            and file_hash(source) == source_hash
+            and file_hash(reference) == reference_hash
+            and staged_database.exists() == staged_exists
+            and (
+                not staged_exists
+                or file_hash(staged_database) == staged_hash
+            )
+            and manifest_path.is_file()
+            and not any(backup_dir.iterdir())
+        )
+
+    # --------------------------------------------------------------
+    # R3G-20: No pending restoration
+    # --------------------------------------------------------------
+
+    empty_dir = working_dir / "empty_restore"
+    empty_dir.mkdir()
+
+    missing_dir = working_dir / "nonexistent_restore"
+
+    report(
+        "R3G-20: No pending restoration detected",
+        inspect_pending_restore(empty_dir) is None
+        and inspect_pending_restore(missing_dir) is None
+        and not any(empty_dir.iterdir())
+        and not missing_dir.exists(),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-21: Valid STAGED restoration
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = prepare_case("staged_inspection")
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    manifest_before = manifest_path.read_bytes()
+    staged_hash = file_hash(staged_database)
+    operational_hash = file_hash(operational)
+
+    report(
+        "R3G-21: STAGED inspection is nondestructive",
+        inspect_pending_restore(restore_dir) == "STAGED"
+        and manifest_path.read_bytes() == manifest_before
+        and file_hash(staged_database) == staged_hash
+        and file_hash(operational) == operational_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-22: Incomplete or invalid staging
+    # --------------------------------------------------------------
+
+    invalid_results = []
+
+    # Missing control record.
+
+    manifest_path.unlink()
+
+    invalid_results.append(
+        rejected(
+            lambda: inspect_pending_restore(restore_dir),
+            "control record is missing",
+        )
+        and file_hash(staged_database) == staged_hash
+        and not manifest_path.exists()
+    )
+
+    manifest_path.write_bytes(manifest_before)
+
+    # Unexpected SQLite staging sidecar.
+
+    sidecar = restore_dir / "pending_restore.db-wal"
+    sidecar.write_bytes(b"Unexpected sidecar")
+
+    invalid_results.append(
+        rejected(
+            lambda: inspect_pending_restore(restore_dir),
+            "unexpected SQLite staging file",
+        )
+        and sidecar.exists()
+        and manifest_path.read_bytes() == manifest_before
+        and file_hash(staged_database) == staged_hash
+    )
+
+    sidecar.unlink()
+
+    # Invalid manifest.
+
+    manifest_path.write_text(
+        "Invalid manifest",
+        encoding="utf-8",
+    )
+
+    invalid_results.append(
+        rejected(
+            lambda: inspect_pending_restore(restore_dir),
+            "inspection failed",
+        )
+        and manifest_path.read_text(encoding="utf-8")
+            == "Invalid manifest"
+        and file_hash(staged_database) == staged_hash
+    )
+
+    manifest_path.write_bytes(manifest_before)
+
+    # STAGED restoration with missing database.
+
+    staged_database.unlink()
+
+    invalid_results.append(
+        rejected(
+            lambda: inspect_pending_restore(restore_dir),
+            "",
+        )
+        and manifest_path.read_bytes() == manifest_before
+        and not staged_database.exists()
+    )
+
+    report(
+        "R3G-22: Incomplete and invalid staging rejected",
+        len(invalid_results) == 4
+        and all(invalid_results)
+        and file_hash(operational) == operational_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-23: Interrupted restoration detection
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = prepare_case(
+        "interrupted_inspection",
+        interrupted=True,
+    )
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    manifest_before = manifest_path.read_bytes()
+    operational_hash = file_hash(operational)
+
+    valid_detected = (
+        inspect_pending_restore(restore_dir) == "RESTORING"
+    )
+
+    staged_database.write_bytes(
+        b"Damaged staged database"
+    )
+
+    damaged_detected = (
+        inspect_pending_restore(restore_dir) == "RESTORING"
+    )
+
+    staged_database.unlink()
+
+    missing_detected = (
+        inspect_pending_restore(restore_dir) == "RESTORING"
+    )
+
+    report(
+        "R3G-23: Interrupted restoration detected",
+        valid_detected
+        and damaged_detected
+        and missing_detected
+        and manifest_path.read_bytes() == manifest_before
+        and file_hash(operational) == operational_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-24: Completed restoration detection
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = prepare_case(
+        "completed_inspection",
+        interrupted=True,
+    )
+
+    restore_service._transition_restore_state(
+        restore_dir,
+        "COMPLETED",
+    )
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    manifest_before = manifest_path.read_bytes()
+    operational_hash = file_hash(operational)
+
+    complete_detected = (
+        inspect_pending_restore(restore_dir) == "COMPLETED"
+    )
+
+    # Simulate interruption during terminal-state cleanup.
+
+    staged_database.unlink()
+
+    manifest_only_detected = (
+        inspect_pending_restore(restore_dir) == "COMPLETED"
+    )
+
+    report(
+        "R3G-24: Completed restoration detected",
+        complete_detected
+        and manifest_only_detected
+        and manifest_path.read_bytes() == manifest_before
+        and file_hash(operational) == operational_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-25 through R3G-27: Successful acceptance
+    # --------------------------------------------------------------
+
+    report(
+        "R3G-25: Current operational database accepted",
+        acceptance_successful(
+            "accept_valid_staging",
+            "VALID",
+        ),
+    )
+
+    report(
+        "R3G-26: Acceptance with missing staged database",
+        acceptance_successful(
+            "accept_missing_staging",
+            "MISSING",
+        ),
+    )
+
+    report(
+        "R3G-27: Acceptance with damaged staged database",
+        acceptance_successful(
+            "accept_damaged_staging",
+            "DAMAGED",
+        ),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-28: Invalid operational database
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = prepare_case(
+        "invalid_operational",
+        interrupted=True,
+    )
+
+    staged_database = restore_dir / "pending_restore.db"
+    manifest_path = restore_dir / "pending_restore.json"
+
+    manifest_before = manifest_path.read_bytes()
+    staged_hash = file_hash(staged_database)
+    source_hash = file_hash(source)
+
+    operational.write_bytes(
+        b"Invalid operational database"
+    )
+
+    operational_hash = file_hash(operational)
+
+    with patch.object(
+        restore_service,
+        "finalize_restored_database",
+    ) as finalize_mock:
+
+        invalid_rejected = rejected(
+            lambda: accept_current_database(
+                operational,
+                restore_dir,
+            ),
+            "Current database acceptance failed",
+        )
+
+    report(
+        "R3G-28: Invalid operational database rejected",
+        invalid_rejected
+        and finalize_mock.call_count == 0
+        and manifest_path.read_bytes() == manifest_before
+        and inspect_pending_restore(restore_dir)
+            == "RESTORING"
+        and file_hash(operational) == operational_hash
+        and file_hash(staged_database) == staged_hash
+        and file_hash(source) == source_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-29: Post-restore processing failure
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = prepare_case(
+        "accept_finalize_failure",
+        interrupted=True,
+    )
+
+    manifest_path = restore_dir / "pending_restore.json"
+    staged_database = restore_dir / "pending_restore.db"
+
+    manifest_before = manifest_path.read_bytes()
+    operational_hash = file_hash(operational)
+    staged_hash = file_hash(staged_database)
+
+    with patch.object(
+        restore_service,
+        "finalize_restored_database",
+        side_effect=RestoreError(
+            "Simulated post-restore processing failure"
+        ),
+    ):
+
+        finalize_rejected = rejected(
+            lambda: accept_current_database(
+                operational,
+                restore_dir,
+            ),
+            "Simulated post-restore processing failure",
+        )
+
+    report(
+        "R3G-29: Acceptance processing failure protected",
+        finalize_rejected
+        and manifest_path.read_bytes() == manifest_before
+        and inspect_pending_restore(restore_dir)
+            == "RESTORING"
+        and file_hash(operational) == operational_hash
+        and file_hash(staged_database) == staged_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-30: ACCEPTED manifest publication failure and retry
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+        expected_hash,
+    ) = prepare_case(
+        "accept_publication_failure",
+        interrupted=True,
+    )
+
+    manifest_path = restore_dir / "pending_restore.json"
+    staged_database = restore_dir / "pending_restore.db"
+
+    manifest_before = manifest_path.read_bytes()
+    staged_hash = file_hash(staged_database)
+    files_before = set(restore_dir.iterdir())
+
+    with patch.object(
+        restore_service.os,
+        "replace",
+        side_effect=OSError(
+            "Simulated ACCEPTED publication failure"
+        ),
+    ):
+
+        publication_rejected = rejected(
+            lambda: accept_current_database(
+                operational,
+                restore_dir,
+            ),
+            "Simulated ACCEPTED publication failure",
+        )
+
+    interrupted_state_ok = (
+        publication_rejected
+        and manifest_path.read_bytes() == manifest_before
+        and inspect_pending_restore(restore_dir)
+            == "RESTORING"
+        and database_content_hash(operational)
+            == expected_hash
+        and file_hash(staged_database) == staged_hash
+        and set(restore_dir.iterdir()) == files_before
+    )
+
+    # Retry after the simulated publication failure.
+    # R3F processing must be safe to repeat.
+
+    accepted_path = accept_current_database(
+        operational,
+        restore_dir,
+    )
+
+    report(
+        "R3G-30: Acceptance publication failure and retry",
+        interrupted_state_ok
+        and accepted_path == operational.resolve()
+        and inspect_pending_restore(restore_dir)
+            == "ACCEPTED"
+        and database_content_hash(operational)
+            == expected_hash
+        and file_hash(staged_database) == staged_hash,
+    )
+
+    # --------------------------------------------------------------
+    # R3G-31: State and cancellation protection
+    # --------------------------------------------------------------
+
+    protection_results = []
+
+    for state in (
+        "STAGED",
+        "RESTORING",
+        "COMPLETED",
+        "ACCEPTED",
+    ):
+
+        (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+            expected_hash,
+        ) = prepare_case(
+            f"protection_{state.lower()}"
+        )
+
+        if state != "STAGED":
+
+            restore_service._transition_restore_state(
+                restore_dir,
+                "RESTORING",
+            )
+
+        if state == "COMPLETED":
+
+            restore_service._transition_restore_state(
+                restore_dir,
+                "COMPLETED",
+            )
+
+        elif state == "ACCEPTED":
+
+            accept_current_database(
+                operational,
+                restore_dir,
+            )
+
+        manifest_path = restore_dir / "pending_restore.json"
+        staged_database = restore_dir / "pending_restore.db"
+
+        manifest_before = manifest_path.read_bytes()
+        staged_hash = file_hash(staged_database)
+        operational_hash = file_hash(operational)
+
+        # Acceptance is permitted only from RESTORING.
+
+        if state != "RESTORING":
+
+            protection_results.append(
+                rejected(
+                    lambda: accept_current_database(
+                        operational,
+                        restore_dir,
+                    ),
+                    "Only an interrupted database restoration",
+                )
+            )
+
+        # Cancellation is permitted only from STAGED.
+
+        if state != "STAGED":
+
+            protection_results.append(
+                rejected(
+                    lambda: cancel_pending_restore(
+                        restore_dir
+                    ),
+                    "Cannot cancel",
+                )
+            )
+
+        # An accepted restoration must never execute again.
+
+        if state == "ACCEPTED":
+
+            protection_results.append(
+                rejected(
+                    lambda: execute_pending_restore(
+                        operational,
+                        restore_dir,
+                        backup_dir,
+                    ),
+                    "already been accepted",
+                )
+            )
+
+            # ACCEPTED is a terminal state.
+
+            for new_state in (
+                "STAGED",
+                "RESTORING",
+                "COMPLETED",
+                "ACCEPTED",
+            ):
+
+                protection_results.append(
+                    rejected(
+                        lambda: (
+                            restore_service._transition_restore_state(
+                                restore_dir,
+                                new_state,
+                            )
+                        ),
+                        "",
+                    )
+                )
+
+        protection_results.append(
+            manifest_path.read_bytes() == manifest_before
+            and file_hash(staged_database) == staged_hash
+            and file_hash(operational) == operational_hash
+            and not any(backup_dir.iterdir())
+            and inspect_pending_restore(restore_dir) == state
+        )
+
+    report(
+        "R3G-31: Acceptance and terminal state protection",
+        len(protection_results) == 15
+        and all(protection_results)
+        and file_hash(reference) == reference_hash,
+    )
+
+
+# ----------------------------------------------------------------------
+# R3G-6 - Restoration cleanup tests
+# ----------------------------------------------------------------------
+
+def run_restore_cleanup_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R3G-6 - RESTORATION CLEANUP")
+    print("=" * 70)
+
+    working_dir = test_dir / "restore_cleanup_tests"
+    working_dir.mkdir()
+
+    reference_hash = file_hash(reference)
+
+    # --------------------------------------------------------------
+    # Common test helpers
+    # --------------------------------------------------------------
+
+    def prepare_case(
+        name: str,
+        state: str,
+    ):
+
+        case_dir = working_dir / name
+        case_dir.mkdir()
+
+        restore_dir = case_dir / "restore"
+        restore_dir.mkdir()
+
+        backup_dir = case_dir / "backup"
+        backup_dir.mkdir()
+
+        operational = make_test_copy(
+            reference,
+            case_dir,
+            "operational.db",
+        )
+
+        source = make_test_copy(
+            reference,
+            case_dir,
+            "selected_backup.db",
+        )
+
+        stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+        if state == "RESTORING":
+
+            restore_service._transition_restore_state(
+                restore_dir,
+                "RESTORING",
+            )
+
+        elif state == "COMPLETED":
+
+            execute_pending_restore(
+                operational,
+                restore_dir,
+                backup_dir,
+            )
+
+        elif state == "ACCEPTED":
+
+            restore_service._transition_restore_state(
+                restore_dir,
+                "RESTORING",
+            )
+
+            accept_current_database(
+                operational,
+                restore_dir,
+            )
+
+        return (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+        )
+
+    def rejected(
+        restore_dir: Path,
+        expected_text: str,
+    ) -> bool:
+
+        try:
+
+            cleanup_pending_restore(restore_dir)
+
+        except RestoreError as exc:
+
+            print(f"      {exc}")
+
+            return expected_text.lower() in str(exc).lower()
+
+        except Exception as exc:
+
+            print(f"      Unexpected exception: {exc}")
+            return False
+
+        else:
+
+            print("      Cleanup unexpectedly succeeded.")
+            return False
+
+    def protected_files(
+        operational: Path,
+        source: Path,
+        backup_dir: Path,
+    ) -> dict:
+
+        paths = [operational, source]
+
+        paths.extend(
+            path
+            for path in backup_dir.rglob("*")
+            if path.is_file()
+        )
+
+        return {
+            path: file_hash(path)
+            for path in paths
+        }
+
+    def files_unchanged(snapshot: dict) -> bool:
+
+        return all(
+            path.is_file()
+            and file_hash(path) == original_hash
+            for path, original_hash in snapshot.items()
+        )
+
+    # --------------------------------------------------------------
+    # R3G-32: No pending restoration
+    # --------------------------------------------------------------
+
+    empty_dir = working_dir / "empty_restore"
+    empty_dir.mkdir()
+
+    missing_dir = working_dir / "nonexistent_restore"
+
+    cleanup_pending_restore(empty_dir)
+    cleanup_pending_restore(missing_dir)
+
+    report(
+        "R3G-32: Cleanup with no pending restoration",
+        empty_dir.is_dir()
+        and not any(empty_dir.iterdir())
+        and not missing_dir.exists(),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-33: Successful COMPLETED cleanup
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+    ) = prepare_case(
+        "completed_cleanup",
+        "COMPLETED",
+    )
+
+    snapshot = protected_files(
+        operational,
+        source,
+        backup_dir,
+    )
+
+    completed_before = (
+        inspect_pending_restore(restore_dir)
+        == "COMPLETED"
+    )
+
+    cleanup_pending_restore(restore_dir)
+
+    report(
+        "R3G-33: COMPLETED restoration cleanup",
+        completed_before
+        and restore_dir.is_dir()
+        and not any(restore_dir.iterdir())
+        and inspect_pending_restore(restore_dir) is None
+        and files_unchanged(snapshot),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-34: Successful ACCEPTED cleanup
+    # --------------------------------------------------------------
+
+    accepted_results = []
+
+    for condition in (
+        "VALID",
+        "MISSING",
+        "DAMAGED",
+    ):
+
+        (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+        ) = prepare_case(
+            f"accepted_{condition.lower()}",
+            "ACCEPTED",
+        )
+
+        staged_database = (
+            restore_dir / "pending_restore.db"
+        )
+
+        if condition == "MISSING":
+
+            staged_database.unlink()
+
+        elif condition == "DAMAGED":
+
+            staged_database.write_bytes(
+                b"Simulated damaged staged database"
+            )
+
+        snapshot = protected_files(
+            operational,
+            source,
+            backup_dir,
+        )
+
+        accepted_before = (
+            inspect_pending_restore(restore_dir)
+            == "ACCEPTED"
+        )
+
+        cleanup_pending_restore(restore_dir)
+
+        accepted_results.append(
+            accepted_before
+            and restore_dir.is_dir()
+            and not any(restore_dir.iterdir())
+            and inspect_pending_restore(restore_dir) is None
+            and files_unchanged(snapshot)
+        )
+
+    report(
+        "R3G-34: ACCEPTED restoration cleanup",
+        len(accepted_results) == 3
+        and all(accepted_results),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-35: Nonterminal state protection
+    # --------------------------------------------------------------
+
+    nonterminal_results = []
+
+    for state in (
+        "STAGED",
+        "RESTORING",
+    ):
+
+        (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+        ) = prepare_case(
+            f"reject_{state.lower()}",
+            state,
+        )
+
+        staged_database = (
+            restore_dir / "pending_restore.db"
+        )
+
+        manifest_path = (
+            restore_dir / "pending_restore.json"
+        )
+
+        staged_hash = file_hash(staged_database)
+        manifest_before = manifest_path.read_bytes()
+
+        snapshot = protected_files(
+            operational,
+            source,
+            backup_dir,
+        )
+
+        nonterminal_results.append(
+            rejected(
+                restore_dir,
+                "Cannot clean up",
+            )
+            and inspect_pending_restore(restore_dir) == state
+            and file_hash(staged_database) == staged_hash
+            and manifest_path.read_bytes() == manifest_before
+            and files_unchanged(snapshot)
+        )
+
+    report(
+        "R3G-35: Nonterminal cleanup rejected",
+        len(nonterminal_results) == 2
+        and all(nonterminal_results),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-36: Invalid staging protection
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+    ) = prepare_case(
+        "invalid_cleanup",
+        "ACCEPTED",
+    )
+
+    staged_database = (
+        restore_dir / "pending_restore.db"
+    )
+
+    manifest_path = (
+        restore_dir / "pending_restore.json"
+    )
+
+    manifest_before = manifest_path.read_bytes()
+    staged_hash = file_hash(staged_database)
+
+    snapshot = protected_files(
+        operational,
+        source,
+        backup_dir,
+    )
+
+    invalid_results = []
+
+    # Invalid control record.
+
+    manifest_path.write_text(
+        "Invalid manifest",
+        encoding="utf-8",
+    )
+
+    invalid_results.append(
+        rejected(
+            restore_dir,
+            "inspection failed",
+        )
+        and manifest_path.read_text(encoding="utf-8")
+            == "Invalid manifest"
+        and file_hash(staged_database) == staged_hash
+    )
+
+    manifest_path.write_bytes(manifest_before)
+
+    # Missing control record.
+
+    manifest_path.unlink()
+
+    invalid_results.append(
+        rejected(
+            restore_dir,
+            "control record is missing",
+        )
+        and not manifest_path.exists()
+        and file_hash(staged_database) == staged_hash
+    )
+
+    manifest_path.write_bytes(manifest_before)
+
+    # Unexpected SQLite staging sidecar.
+
+    sidecar = restore_dir / "pending_restore.db-wal"
+    sidecar.write_bytes(b"Unexpected sidecar")
+
+    invalid_results.append(
+        rejected(
+            restore_dir,
+            "unexpected SQLite staging file",
+        )
+        and sidecar.is_file()
+        and manifest_path.read_bytes() == manifest_before
+        and file_hash(staged_database) == staged_hash
+    )
+
+    sidecar.unlink()
+
+    # Staged database path is a directory rather than a file.
+
+    staged_database.unlink()
+    staged_database.mkdir()
+
+    protected_entry = staged_database / "protected.txt"
+    protected_entry.write_text(
+        "Do not remove",
+        encoding="utf-8",
+    )
+
+    invalid_results.append(
+        rejected(
+            restore_dir,
+            "Unexpected restore staging entry",
+        )
+        and staged_database.is_dir()
+        and protected_entry.read_text(encoding="utf-8")
+            == "Do not remove"
+        and manifest_path.read_bytes() == manifest_before
+    )
+
+    report(
+        "R3G-36: Invalid cleanup conditions rejected",
+        len(invalid_results) == 4
+        and all(invalid_results)
+        and files_unchanged(snapshot),
+    )
+
+    # --------------------------------------------------------------
+    # R3G-37 and R3G-38:
+    # Simulated cleanup failures and successful retry
+    # --------------------------------------------------------------
+
+    original_unlink = Path.unlink
+
+    for test_id, filename in (
+        ("R3G-37", "pending_restore.db"),
+        ("R3G-38", "pending_restore.json"),
+    ):
+
+        (
+            operational,
+            source,
+            restore_dir,
+            backup_dir,
+        ) = prepare_case(
+            f"failure_{test_id.lower()}",
+            "COMPLETED",
+        )
+
+        staged_database = (
+            restore_dir / "pending_restore.db"
+        )
+
+        manifest_path = (
+            restore_dir / "pending_restore.json"
+        )
+
+        manifest_before = manifest_path.read_bytes()
+        staged_hash = file_hash(staged_database)
+
+        snapshot = protected_files(
+            operational,
+            source,
+            backup_dir,
+        )
+
+        failure_path = restore_dir / filename
+
+        def simulated_unlink(
+            path,
+            *args,
+            **kwargs,
+        ):
+
+            if path == failure_path:
+
+                raise OSError(
+                    "Simulated cleanup removal failure"
+                )
+
+            return original_unlink(
+                path,
+                *args,
+                **kwargs,
+            )
+
+        with patch.object(
+            Path,
+            "unlink",
+            simulated_unlink,
+        ):
+
+            failure_rejected = rejected(
+                restore_dir,
+                "Simulated cleanup removal failure",
+            )
+
+        # The manifest must remain unchanged regardless
+        # of which removal operation failed.
+
+        manifest_retained = (
+            manifest_path.is_file()
+            and manifest_path.read_bytes() == manifest_before
+        )
+
+        if filename == "pending_restore.db":
+
+            staging_condition_ok = (
+                staged_database.is_file()
+                and file_hash(staged_database) == staged_hash
+            )
+
+        else:
+
+            staging_condition_ok = (
+                not staged_database.exists()
+            )
+
+        interrupted_cleanup_ok = (
+            failure_rejected
+            and manifest_retained
+            and staging_condition_ok
+            and inspect_pending_restore(restore_dir)
+                == "COMPLETED"
+            and files_unchanged(snapshot)
+        )
+
+        # Retry after removing the simulated failure.
+
+        cleanup_pending_restore(restore_dir)
+
+        report(
+            f"{test_id}: Cleanup removal failure and retry "
+            f"({filename})",
+            interrupted_cleanup_ok
+            and restore_dir.is_dir()
+            and not any(restore_dir.iterdir())
+            and inspect_pending_restore(restore_dir) is None
+            and files_unchanged(snapshot),
+        )
+
+    # --------------------------------------------------------------
+    # R3G-39: Repeated cleanup and unrelated file protection
+    # --------------------------------------------------------------
+
+    (
+        operational,
+        source,
+        restore_dir,
+        backup_dir,
+    ) = prepare_case(
+        "repeated_cleanup",
+        "COMPLETED",
+    )
+
+    # Represent recovery files that must never be removed
+    # by ordinary restoration cleanup.
+
+    damaged_dir = (
+        backup_dir / "OutpostX-Damaged-Test"
+    )
+
+    damaged_dir.mkdir()
+
+    preserved_database = damaged_dir / "outpostx.db"
+
+    preserved_database.write_bytes(
+        b"Simulated preserved damaged database"
+    )
+
+    preserved_sidecar = damaged_dir / "outpostx.db-wal"
+
+    preserved_sidecar.write_bytes(
+        b"Simulated preserved SQLite sidecar"
+    )
+
+    unrelated_file = restore_dir / "unrelated.txt"
+
+    unrelated_file.write_text(
+        "Unrelated restoration directory file",
+        encoding="utf-8",
+    )
+
+    snapshot = protected_files(
+        operational,
+        source,
+        backup_dir,
+    )
+
+    snapshot[unrelated_file] = file_hash(unrelated_file)
+
+    cleanup_pending_restore(restore_dir)
+
+    first_cleanup_ok = (
+        inspect_pending_restore(restore_dir) is None
+        and set(restore_dir.iterdir()) == {unrelated_file}
+        and files_unchanged(snapshot)
+    )
+
+    # Repeated cleanup must be harmless.
+
+    cleanup_pending_restore(restore_dir)
+    cleanup_pending_restore(restore_dir)
+
+    report(
+        "R3G-39: Repeated cleanup and file protection",
+        first_cleanup_ok
+        and restore_dir.is_dir()
+        and inspect_pending_restore(restore_dir) is None
+        and set(restore_dir.iterdir()) == {unrelated_file}
+        and files_unchanged(snapshot)
+        and file_hash(reference) == reference_hash,
+    )
 
 
 # ----------------------------------------------------------------------

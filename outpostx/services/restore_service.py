@@ -23,6 +23,7 @@ import tempfile
 import time
 
 from contextlib import closing
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -98,13 +99,44 @@ class RestoreRecoveryFailedError(RestoreError):
 
 
 # ----------------------------------------------------------------------
+# Restore execution result
+# ----------------------------------------------------------------------
+
+@dataclass
+class RestoreResult:
+    """
+    Result of a successfully completed database restoration.
+
+    Recovery paths are populated only when applicable
+    to the restoration method used.
+    """
+
+    operational_db_path: Path
+    safety_backup_path: Path | None = None
+    damaged_database_dir: Path | None = None
+
+
+
+# ----------------------------------------------------------------------
 # Restore staging configuration
 # ----------------------------------------------------------------------
 
 _PENDING_DATABASE_FILENAME = "pending_restore.db"
 _PENDING_MANIFEST_FILENAME = "pending_restore.json"
 
-_RESTORE_FORMAT_VERSION = 1
+_RESTORE_FORMAT_VERSION = 2
+
+_RESTORE_STATE_STAGED = "STAGED"
+_RESTORE_STATE_RESTORING = "RESTORING"
+_RESTORE_STATE_COMPLETED = "COMPLETED"
+_RESTORE_STATE_ACCEPTED = "ACCEPTED"
+
+_RESTORE_VALID_STATES = (
+    _RESTORE_STATE_STAGED,
+    _RESTORE_STATE_RESTORING,
+    _RESTORE_STATE_COMPLETED,
+    _RESTORE_STATE_ACCEPTED,
+)
 
 # ----------------------------------------------------------------------
 # Database replacement configuration
@@ -901,14 +933,20 @@ def _rollback_database(
 def _write_pending_manifest(
     manifest_path: Path,
     manifest: dict,
+    *,
+    replace_existing: bool = False,
 ) -> None:
     """
-    Publish the pending restore control record.
+    Publish or update the pending restore control record.
 
-    Write and flush a temporary file before publishing the
-    completed control record.
+    Write and synchronize a temporary file before publishing
+    the completed control record.
 
-    The control record is the final staging completion marker.
+    By default, an existing control record is protected
+    against replacement.
+
+    Controlled state transitions may explicitly authorize
+    replacement of an existing control record.
     """
 
     temp_path = None
@@ -936,7 +974,19 @@ def _write_pending_manifest(
 
             os.fsync(temp_file.fileno())
 
-        if _path_exists(manifest_path):
+        if replace_existing:
+
+            if (
+                manifest_path.is_symlink()
+                or not manifest_path.is_file()
+            ):
+                raise RestoreError(
+                    "The existing pending restore control record "
+                    "is missing or is not a regular file."
+                )
+
+        elif _path_exists(manifest_path):
+
             raise RestoreError(
                 "A pending restore control record already exists."
             )
@@ -1087,6 +1137,8 @@ def stage_restore(
         manifest = {
             "format_version": _RESTORE_FORMAT_VERSION,
 
+            "state": _RESTORE_STATE_STAGED,
+
             "staged_at": datetime.now(
                 timezone.utc
             ).isoformat(
@@ -1163,6 +1215,211 @@ def has_pending_restore(
     )
 
     return _path_exists(manifest_path)
+
+
+# ----------------------------------------------------------------------
+# Pending restore state inspection
+# ----------------------------------------------------------------------
+
+def inspect_pending_restore(
+    restore_dir: Path | str,
+) -> str | None:
+    """
+    Inspect the persistent state of a pending database restore.
+
+    Returns:
+        None:
+            No pending restoration exists.
+
+        STAGED:
+            A valid pending restoration awaits execution.
+
+        RESTORING:
+            A restoration was started but was not confirmed
+            complete.
+
+        COMPLETED:
+            A restoration completed and requires cleanup.
+
+        ACCEPTED:
+            The current operational database was explicitly
+            accepted and restoration cleanup is required.
+    Raises:
+        RestoreError:
+            An invalid or unexpected staging condition
+            prevents safe continuation.
+
+    This function does not modify any restoration files
+    or the operational database.
+    """
+
+    try:
+        directory = (
+            Path(restore_dir).expanduser().resolve()
+        )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        staged_database = (
+            directory / _PENDING_DATABASE_FILENAME
+        )
+
+        # ----------------------------------------------------------
+        # Verify the restore directory, if present.
+        # ----------------------------------------------------------
+
+        if not _path_exists(directory):
+            return None
+
+        if not directory.is_dir():
+            raise RestoreError(
+                "The restore directory is not a directory:\n"
+                f"{directory}"
+            )
+
+        # ----------------------------------------------------------
+        # Reject unexpected SQLite staging sidecar files.
+        # ----------------------------------------------------------
+
+        for suffix in ("-journal", "-wal", "-shm"):
+
+            sidecar = staged_database.with_name(
+                staged_database.name + suffix
+            )
+
+            if _path_exists(sidecar):
+                raise RestoreError(
+                    "An unexpected SQLite staging file exists:\n"
+                    f"{sidecar}"
+                )
+
+        # ----------------------------------------------------------
+        # Determine whether a pending restoration exists.
+        # ----------------------------------------------------------
+
+        manifest_exists = _path_exists(manifest_path)
+
+        database_exists = _path_exists(staged_database)
+
+        if not manifest_exists:
+
+            if database_exists:
+                raise RestoreError(
+                    "An incomplete database restore staging "
+                    "operation was detected.\n\n"
+                    "The pending restore control record "
+                    "is missing."
+                )
+
+            return None
+
+        # ----------------------------------------------------------
+        # Verify and read the persistent control record.
+        # ----------------------------------------------------------
+
+        if (
+            manifest_path.is_symlink()
+            or not manifest_path.is_file()
+        ):
+            raise RestoreError(
+                "The pending restore control record "
+                "is not a regular file."
+            )
+
+        with manifest_path.open(
+            "r",
+            encoding="utf-8",
+        ) as manifest_file:
+
+            manifest = json.load(manifest_file)
+
+        if not isinstance(manifest, dict):
+            raise RestoreError(
+                "Invalid pending restore control record."
+            )
+
+        # ----------------------------------------------------------
+        # Verify the control record format and state.
+        # ----------------------------------------------------------
+
+        version = manifest.get("format_version")
+
+        if (
+            type(version) is not int
+            or version != _RESTORE_FORMAT_VERSION
+        ):
+            raise RestoreError(
+                "Unsupported pending restore control "
+                "record format."
+            )
+
+        state = manifest.get("state")
+
+        if (
+            not isinstance(state, str)
+            or state not in _RESTORE_VALID_STATES
+        ):
+            raise RestoreError(
+                "Invalid pending restore state."
+            )
+
+        # ----------------------------------------------------------
+        # Detect an interrupted or accepted restoration.
+        #
+        # Neither condition requires a valid staged database.
+        # ----------------------------------------------------------
+
+        if state in (
+            _RESTORE_STATE_RESTORING,
+            _RESTORE_STATE_ACCEPTED,
+        ):
+
+            return state
+
+        # ----------------------------------------------------------
+        # Detect interrupted successful restoration cleanup.
+        #
+        # The staged database may already have been removed.
+        # ----------------------------------------------------------
+
+        if (
+            state == _RESTORE_STATE_COMPLETED
+            and not database_exists
+        ):
+
+            if (
+                manifest.get("database_file")
+                != _PENDING_DATABASE_FILENAME
+            ):
+                raise RestoreError(
+                    "Invalid pending restore database filename."
+                )
+
+            return state
+
+        # ----------------------------------------------------------
+        # Validate the remaining pending restoration.
+        #
+        # Applies to STAGED and COMPLETED when the staged
+        # database is still present.
+        # ----------------------------------------------------------
+
+        validate_pending_restore(directory)
+
+        return state
+
+    except RestoreError:
+        raise
+
+    except (OSError, ValueError, RuntimeError) as exc:
+
+        raise RestoreError(
+            "Pending restore inspection failed:\n\n"
+            f"{exc}"
+        ) from exc
+
 
 # ----------------------------------------------------------------------
 # Pending restore validation
@@ -1288,6 +1545,7 @@ def validate_pending_restore(
 
         required_fields = {
             "format_version",
+            "state",
             "staged_at",
             "source_file",
             "database_file",
@@ -1319,6 +1577,20 @@ def validate_pending_restore(
             raise RestoreError(
                 "Unsupported pending restore control "
                 "record format."
+            )
+
+        # --------------------------------------------------------------
+        # Verify the persistent restore state.
+        # --------------------------------------------------------------
+
+        state = manifest["state"]
+
+        if (
+            not isinstance(state, str)
+            or state not in _RESTORE_VALID_STATES
+        ):
+            raise RestoreError(
+                "Invalid pending restore state."
             )
 
         # --------------------------------------------------------------
@@ -1437,6 +1709,128 @@ def validate_pending_restore(
 
 
 # ----------------------------------------------------------------------
+# Pending restore state transitions
+# ----------------------------------------------------------------------
+
+def _transition_restore_state(
+    restore_dir: Path | str,
+    new_state: str,
+) -> None:
+    """
+    Perform a persistent pending restore state transition.
+
+    Supported transitions:
+
+        STAGED    -> RESTORING
+        RESTORING -> COMPLETED
+        RESTORING -> ACCEPTED
+
+    Preserve all other manifest fields.
+
+    Raise RestoreError if the pending restore is invalid
+    or the requested state transition cannot be completed.
+    """
+
+    try:
+        directory = (
+            Path(restore_dir).expanduser().resolve()
+        )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        # --------------------------------------------------------------
+        # Validate the requested state.
+        # --------------------------------------------------------------
+
+        if (
+            not isinstance(new_state, str)
+            or new_state not in _RESTORE_VALID_STATES
+        ):
+            raise RestoreError(
+                "Invalid requested restore state."
+            )
+
+        # --------------------------------------------------------------
+        # Validate the existing pending restore.
+        # --------------------------------------------------------------
+
+        if new_state == _RESTORE_STATE_ACCEPTED:
+
+            if inspect_pending_restore(directory) != (
+                _RESTORE_STATE_RESTORING
+            ):
+                raise RestoreError(
+                    "Only an interrupted database restoration "
+                    "may be accepted."
+                )
+
+        else:
+            validate_pending_restore(directory)
+
+        # --------------------------------------------------------------
+        # Read the existing control record.
+        # --------------------------------------------------------------
+
+        with manifest_path.open(
+            "r",
+            encoding="utf-8",
+        ) as manifest_file:
+
+            manifest = json.load(manifest_file)
+
+        current_state = manifest["state"]
+
+        # --------------------------------------------------------------
+        # Permit only forward state transitions.
+        # --------------------------------------------------------------
+
+        allowed_transitions = {
+            _RESTORE_STATE_STAGED: (
+                _RESTORE_STATE_RESTORING,
+            ),
+
+            _RESTORE_STATE_RESTORING: (
+                _RESTORE_STATE_COMPLETED,
+                _RESTORE_STATE_ACCEPTED,
+            ),
+        }
+
+        if new_state not in allowed_transitions.get(
+            current_state, ()
+        ):
+
+            raise RestoreError(
+                "Invalid pending restore state transition:\n"
+                f"{current_state} -> {new_state}"
+            )
+
+        # --------------------------------------------------------------
+        # Update only the persistent state.
+        # --------------------------------------------------------------
+
+        manifest["state"] = new_state
+
+        # --------------------------------------------------------------
+        # Publish the updated control record.
+        # --------------------------------------------------------------
+
+        _write_pending_manifest(
+            manifest_path,
+            manifest,
+            replace_existing=True,
+        )
+
+    except (OSError, ValueError, RuntimeError) as exc:
+
+        raise RestoreError(
+            "Pending restore state transition failed:\n\n"
+            f"{exc}\n\n"
+            "Do not continue normal OutpostX operation."
+        ) from exc
+
+# ----------------------------------------------------------------------
 # Pending restore cancellation
 # ----------------------------------------------------------------------
 
@@ -1444,19 +1838,24 @@ def cancel_pending_restore(
     restore_dir: Path | str,
 ) -> None:
     """
-    Cancel a pending or incomplete database restore.
+    Cancel a pending database restore that has not started.
 
-    Remove the pending restore control record first,
-    followed by the staged database.
+    Cancellation is permitted only when no pending
+    restoration exists or the persistent control record
+    establishes that the restoration is STAGED.
+
+    Remove the staged database first, followed by the
+    pending restore control record.
+
+    A STAGED restoration may be cancelled even when
+    the staged database is missing or invalid.
 
     No operational database, original backup, or
     pre-restore safety backup is intentionally modified.
 
-    Cancellation is permitted even when the pending
-    restore is incomplete or invalid.
-
     Raises:
-        RestoreError: If cancellation cannot be completed.
+        RestoreError: If cancellation is unsafe or
+        cannot be completed.
     """
 
     try:
@@ -1478,23 +1877,27 @@ def cancel_pending_restore(
             directory / _PENDING_DATABASE_FILENAME
         )
 
-        # --------------------------------------------------------------
+        # ----------------------------------------------------------
         # Reject unexpected directory entries.
-        # --------------------------------------------------------------
+        # ----------------------------------------------------------
 
         for path in (manifest_path, staged_database):
 
             if (
                 _path_exists(path)
-                and not path.is_symlink()
-                and not path.is_file()
+                and (
+                    path.is_symlink()
+                    or not path.is_file()
+                )
             ):
                 raise RestoreError(
                     "Unexpected restore staging entry:\n"
                     f"{path}"
                 )
 
+        # ----------------------------------------------------------
         # Do not remove SQLite sidecar files.
+        # ----------------------------------------------------------
 
         for suffix in ("-journal", "-wal", "-shm"):
 
@@ -1509,24 +1912,203 @@ def cancel_pending_restore(
                     f"{sidecar}"
                 )
 
-        # --------------------------------------------------------------
-        # Remove the completion marker FIRST.
-        # --------------------------------------------------------------
+        # ----------------------------------------------------------
+        # Determine whether anything needs to be cancelled.
+        # ----------------------------------------------------------
 
-        manifest_path.unlink(missing_ok=True)
+        if not _path_exists(manifest_path):
 
-        # --------------------------------------------------------------
-        # Remove the staged database.
-        # --------------------------------------------------------------
+            if _path_exists(staged_database):
+                raise RestoreError(
+                    "Cannot cancel the pending restore.\n\n"
+                    "The pending restore control record "
+                    "is missing."
+                )
+
+            return
+
+        # ----------------------------------------------------------
+        # Read and verify the persistent control record.
+        # ----------------------------------------------------------
+
+        with manifest_path.open(
+            "r",
+            encoding="utf-8",
+        ) as manifest_file:
+
+            manifest = json.load(manifest_file)
+
+        if not isinstance(manifest, dict):
+            raise RestoreError(
+                "Invalid pending restore control record."
+            )
+
+        version = manifest.get("format_version")
+
+        if (
+            type(version) is not int
+            or version != _RESTORE_FORMAT_VERSION
+        ):
+            raise RestoreError(
+                "Unsupported pending restore control "
+                "record format."
+            )
+
+        state = manifest.get("state")
+
+        if (
+            not isinstance(state, str)
+            or state not in _RESTORE_VALID_STATES
+        ):
+            raise RestoreError(
+                "Invalid pending restore state."
+            )
+
+        # ----------------------------------------------------------
+        # Permit cancellation only before restoration starts.
+        # ----------------------------------------------------------
+
+        if state != _RESTORE_STATE_STAGED:
+
+            raise RestoreError(
+                "Cannot cancel the pending restore.\n\n"
+                f"Current restoration state: {state}\n\n"
+                "The pending restoration files have "
+                "been retained."
+            )
+
+        # ----------------------------------------------------------
+        # Remove the staged database FIRST.
+        # ----------------------------------------------------------
 
         staged_database.unlink(missing_ok=True)
+
+        # ----------------------------------------------------------
+        # Remove the persistent control record LAST.
+        # ----------------------------------------------------------
+
+        manifest_path.unlink(missing_ok=True)
 
     except RestoreError:
         raise
 
-    except (OSError, RuntimeError) as exc:
+    except (OSError, ValueError, RuntimeError) as exc:
+
         raise RestoreError(
             f"Pending restore cancellation failed:\n{exc}"
+        ) from exc
+
+# ----------------------------------------------------------------------
+# R3G-5 - Completed restoration cleanup
+# ----------------------------------------------------------------------
+
+def cleanup_pending_restore(
+    restore_dir: Path | str,
+) -> None:
+    """
+    Remove pending restoration files following a completed
+    or explicitly accepted database restoration.
+
+    Cleanup is permitted only in COMPLETED or ACCEPTED state.
+
+    If no pending restoration exists, return successfully.
+
+    Remove the staged database first and the control record
+    last so cleanup can be repeated following an interruption.
+
+    The operational database, original backup, safety backups,
+    and preserved damaged database files are not removed.
+
+    Raise RestoreError if cleanup cannot be safely completed.
+    """
+
+    try:
+
+        directory = Path(
+            restore_dir
+        ).expanduser().resolve()
+
+        # ----------------------------------------------------------
+        # Determine the current persistent restoration state.
+        # ----------------------------------------------------------
+
+        state = inspect_pending_restore(directory)
+
+        if state is None:
+
+            return
+
+        # ----------------------------------------------------------
+        # Cleanup is permitted only for terminal states.
+        # ----------------------------------------------------------
+
+        if state not in (
+            _RESTORE_STATE_COMPLETED,
+            _RESTORE_STATE_ACCEPTED,
+        ):
+
+            raise RestoreError(
+                "Cannot clean up the pending restoration.\n\n"
+                f"Current restoration state: {state}\n\n"
+                "The pending restoration files have been retained."
+            )
+
+        # ----------------------------------------------------------
+        # Identify the two restoration staging files.
+        # ----------------------------------------------------------
+
+        staged_database = (
+            directory / _PENDING_DATABASE_FILENAME
+        )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        # ----------------------------------------------------------
+        # Reject unexpected filesystem entries.
+        # ----------------------------------------------------------
+
+        for path in (staged_database, manifest_path):
+
+            if (
+                _path_exists(path)
+                and (
+                    path.is_symlink()
+                    or not path.is_file()
+                )
+            ):
+
+                raise RestoreError(
+                    "Unexpected restore staging entry:\n"
+                    f"{path}"
+                )
+
+        # ----------------------------------------------------------
+        # Remove the staged database first.
+        #
+        # A missing staged database is permitted when resuming
+        # cleanup or following controlled acceptance.
+        # ----------------------------------------------------------
+
+        staged_database.unlink(missing_ok=True)
+
+        # ----------------------------------------------------------
+        # Remove the control record last.
+        # ----------------------------------------------------------
+
+        manifest_path.unlink(missing_ok=True)
+
+    except RestoreError:
+
+        raise
+
+    except (OSError, ValueError, RuntimeError) as exc:
+
+        raise RestoreError(
+            "Pending restoration cleanup failed:\n\n"
+            f"{exc}\n\n"
+            "Restoration cleanup has not been confirmed complete."
         ) from exc
 
 
@@ -2127,6 +2709,318 @@ def finalize_restored_database(
 
         raise RestoreError(
             "Post-restore database processing failed:\n\n"
+            f"{exc}\n\n"
+            "Do not continue normal OutpostX operation."
+        ) from exc
+
+
+# ----------------------------------------------------------------------
+# R3G - Pending restore execution coordinator
+# ----------------------------------------------------------------------
+
+def execute_pending_restore(
+    operational_db_path: Path | str,
+    restore_dir: Path | str,
+    backup_dir: Path | str,
+) -> RestoreResult:
+    """
+    Execute a previously staged OutpostX database restore.
+
+    Responsibilities:
+        - Validate the pending restore.
+        - Determine the operational database condition.
+        - Persist RESTORING state.
+        - Execute the appropriate restoration method.
+        - Perform post-restore processing.
+        - Persist COMPLETED state.
+        - Return the restoration result.
+
+    Pending restore files are retained for subsequent cleanup.
+
+    Raise RestoreError if restoration cannot be completed.
+    """
+
+    operational = Path(
+        operational_db_path
+    ).expanduser()
+
+    directory = Path(
+        restore_dir
+    ).expanduser().resolve()
+
+    backups = Path(
+        backup_dir
+    ).expanduser().resolve()
+
+    # --------------------------------------------------------------
+    # Inspect the persistent restoration state.
+    # --------------------------------------------------------------
+
+    state = inspect_pending_restore(directory)
+
+    if state is None:
+
+        raise RestoreError(
+            "No pending database restoration exists."
+        )
+
+    if state == _RESTORE_STATE_RESTORING:
+
+        raise RestoreError(
+            "A previous database restoration was started "
+            "but was not confirmed complete.\n\n"
+            "The pending restoration files have been retained.\n\n"
+            "Do not repeat the database restoration."
+        )
+
+    if state == _RESTORE_STATE_COMPLETED:
+
+        raise RestoreError(
+            "The pending database restoration has "
+            "already completed.\n\n"
+            "Restoration cleanup is required."
+        )
+
+    if state == _RESTORE_STATE_ACCEPTED:
+
+        raise RestoreError(
+            "The current operational database has "
+            "already been accepted.\n\n"
+            "Restoration cleanup is required."
+        )
+    
+
+    # --------------------------------------------------------------
+    # Identify the validated staged database.
+    # --------------------------------------------------------------
+
+    staged_database = (
+        directory / _PENDING_DATABASE_FILENAME
+    )
+
+    # --------------------------------------------------------------
+    # Verify that the operational database is not a staging file.
+    # --------------------------------------------------------------
+
+    manifest_path = directory / _PENDING_MANIFEST_FILENAME
+
+    if (
+        _same_file(operational, staged_database)
+        or _same_file(operational, manifest_path)
+    ):
+        raise RestoreError(
+            "The operational database refers to a "
+            "pending restore staging file."
+        )
+
+    # --------------------------------------------------------------
+    # Determine the operational database condition.
+    # --------------------------------------------------------------
+
+    if not _path_exists(operational):
+
+        database_condition = "MISSING"
+
+    elif _is_database_damaged(operational):
+
+        database_condition = "DAMAGED"
+
+    else:
+
+        # A database may be healthy but incompatible
+        # with the current version of OutpostX.
+
+        validate_restore_compatibility(operational)
+
+        database_condition = "HEALTHY"
+
+    operational = operational.resolve()
+
+    # --------------------------------------------------------------
+    # Persist RESTORING before executing any restoration method.
+    # --------------------------------------------------------------
+
+    _transition_restore_state(
+        directory,
+        _RESTORE_STATE_RESTORING,
+    )
+
+    # --------------------------------------------------------------
+    # Execute the appropriate restoration method.
+    # --------------------------------------------------------------
+
+    result = RestoreResult(
+        operational_db_path=operational,
+    )
+
+    if database_condition == "MISSING":
+
+        result.operational_db_path = restore_missing_database(
+            operational_db_path=operational,
+            restore_dir=directory,
+        )
+
+    elif database_condition == "DAMAGED":
+
+        (
+            result.operational_db_path,
+            result.damaged_database_dir,
+        ) = restore_damaged_database(
+            operational_db_path=operational,
+            restore_dir=directory,
+            backup_dir=backups,
+        )
+
+    else:
+
+        result.safety_backup_path = restore_existing_database(
+            operational_db_path=operational,
+            restore_dir=directory,
+            backup_dir=backups,
+        )
+
+    # --------------------------------------------------------------
+    # Perform common post-restore processing and final validation.
+    # --------------------------------------------------------------
+
+    finalize_restored_database(
+        result.operational_db_path
+    )
+
+    # --------------------------------------------------------------
+    # Persist successful restoration.
+    # --------------------------------------------------------------
+
+    _transition_restore_state(
+        directory,
+        _RESTORE_STATE_COMPLETED,
+    )
+
+    return result
+
+# ----------------------------------------------------------------------
+# R3G-4D - Controlled acceptance of the current operational database
+# ----------------------------------------------------------------------
+
+def accept_current_database(
+    operational_db_path: Path | str,
+    restore_dir: Path | str,
+) -> Path:
+    """
+    Accept the current operational database following an
+    interrupted database restoration.
+
+    The caller must obtain explicit operator authorization
+    before invoking this function.
+
+    Responsibilities:
+        - Require RESTORING state.
+        - Protect pending restoration files.
+        - Validate the current operational database.
+        - Perform post-restore database processing.
+        - Persist ACCEPTED state.
+
+    No database replacement or automatic rollback is performed.
+
+    Pending restoration files and recovery files are retained
+    for subsequent cleanup.
+
+    Return the accepted operational database path.
+
+    Raise RestoreError if acceptance cannot be completed.
+    """
+
+    try:
+
+        operational = Path(
+            operational_db_path
+        ).expanduser()
+
+        directory = Path(
+            restore_dir
+        ).expanduser().resolve()
+
+        # ----------------------------------------------------------
+        # Acceptance is permitted only following an
+        # interrupted restoration.
+        # ----------------------------------------------------------
+
+        state = inspect_pending_restore(directory)
+
+        if state != _RESTORE_STATE_RESTORING:
+
+            raise RestoreError(
+                "Only an interrupted database restoration "
+                "may be accepted."
+            )
+
+        # ----------------------------------------------------------
+        # Verify that the operational database is not a
+        # pending restoration staging file.
+        # ----------------------------------------------------------
+
+        staged_database = (
+            directory / _PENDING_DATABASE_FILENAME
+        )
+
+        manifest_path = (
+            directory / _PENDING_MANIFEST_FILENAME
+        )
+
+        if (
+            _same_file(operational, staged_database)
+            or _same_file(operational, manifest_path)
+        ):
+            raise RestoreError(
+                "The operational database refers to a "
+                "pending restore staging file."
+            )
+
+        # ----------------------------------------------------------
+        # Require an existing regular operational database.
+        # ----------------------------------------------------------
+
+        if (
+            operational.is_symlink()
+            or not operational.is_file()
+        ):
+            raise RestoreError(
+                "The operational database is missing "
+                "or is not a regular file:\n"
+                f"{operational}"
+            )
+
+        operational = operational.resolve()
+
+        # ----------------------------------------------------------
+        # Validate the operational database BEFORE making
+        # any post-restore changes.
+        # ----------------------------------------------------------
+
+        validate_restore_compatibility(operational)
+
+        # ----------------------------------------------------------
+        # Reuse existing post-restore processing and
+        # final database validation.
+        # ----------------------------------------------------------
+
+        finalize_restored_database(operational)
+
+        # ----------------------------------------------------------
+        # Persist explicit acceptance.
+        # ----------------------------------------------------------
+
+        _transition_restore_state(
+            directory,
+            _RESTORE_STATE_ACCEPTED,
+        )
+
+        return operational
+
+    except (RestoreError, OSError, RuntimeError) as exc:
+
+        raise RestoreError(
+            "Current database acceptance failed:\n\n"
             f"{exc}\n\n"
             "Do not continue normal OutpostX operation."
         ) from exc

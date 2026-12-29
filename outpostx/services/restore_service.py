@@ -1393,6 +1393,22 @@ def inspect_pending_restore(
             )
 
         # ----------------------------------------------------------
+        # Verify the expected staged database filename.
+        #
+        # This control record field is required for all
+        # restoration states, even when the staged database
+        # is missing or no longer required.
+        # ----------------------------------------------------------
+
+        if (
+            manifest.get("database_file")
+            != _PENDING_DATABASE_FILENAME
+        ):
+            raise RestoreError(
+                "Invalid pending restore database filename."
+            )
+
+        # ----------------------------------------------------------
         # Detect an interrupted or accepted restoration.
         #
         # Neither condition requires a valid staged database.
@@ -1415,14 +1431,6 @@ def inspect_pending_restore(
             state == _RESTORE_STATE_COMPLETED
             and not database_exists
         ):
-
-            if (
-                manifest.get("database_file")
-                != _PENDING_DATABASE_FILENAME
-            ):
-                raise RestoreError(
-                    "Invalid pending restore database filename."
-                )
 
             return state
 
@@ -2183,14 +2191,11 @@ def restore_existing_database(
     replacing the operational database contents.
 
     IMPORTANT:
-        Development implementation for disposable database
-        testing only.
+        The restoration execution coordinator is responsible
+        for persistent restore-state tracking.
 
         Automatic rollback is attempted if database
         replacement or post-replacement validation fails.
-
-        Persistent restore-state tracking must be
-        implemented before production use.
 
     Returns:
         Path to the verified pre-restore safety backup.
@@ -2269,12 +2274,6 @@ def restore_existing_database(
         staged_database = validate_pending_restore(directory)
 
         # --------------------------------------------------------------
-        # TODO R3G:
-        # Persist RESTORING state and safety backup information
-        # before modifying the operational database.
-        # --------------------------------------------------------------
-
-        # --------------------------------------------------------------
         # Replace the operational database contents.
         # --------------------------------------------------------------
 
@@ -2312,14 +2311,6 @@ def restore_existing_database(
             "Database replacement and compatibility "
             "validation completed successfully.",
         )
-
-        # --------------------------------------------------------------
-        # TODO R3F:
-        # Perform post-restore processing and final validation.
-        #
-        # TODO R3G:
-        # Record successful restoration before staging cleanup.
-        # --------------------------------------------------------------
 
         return safety_backup
 
@@ -2461,12 +2452,6 @@ def restore_missing_database(
                 )
 
         # --------------------------------------------------------------
-        # TODO R3G:
-        # Persist RESTORING state before recreating
-        # the operational database.
-        # --------------------------------------------------------------
-
-        # --------------------------------------------------------------
         # Recreate the operational database using the
         # existing verified database backup mechanism.
         # --------------------------------------------------------------
@@ -2481,14 +2466,6 @@ def restore_missing_database(
         # --------------------------------------------------------------
 
         validate_restore_compatibility(restored_path)
-
-        # --------------------------------------------------------------
-        # TODO R3F:
-        # Perform post-restore processing and final validation.
-        #
-        # TODO R3G:
-        # Record successful restoration before staging cleanup.
-        # --------------------------------------------------------------
 
         return restored_path
 
@@ -2687,12 +2664,6 @@ def restore_damaged_database(
                 candidate = backups / (
                     f"{base_name}-{counter:03d}"
                 )
-
-        # --------------------------------------------------------------
-        # TODO R3G:
-        # Persist RESTORING state and preservation directory
-        # before moving any operational database files.
-        # --------------------------------------------------------------
 
         # --------------------------------------------------------------
         # Preserve the damaged database and SQLite sidecar files.

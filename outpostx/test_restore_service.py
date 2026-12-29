@@ -58,6 +58,7 @@ from services.restore_service import (
     inspect_pending_restore,
     accept_current_database,
     cleanup_pending_restore,
+    _transition_restore_state,
 )
 
 # ----------------------------------------------------------------------
@@ -768,7 +769,8 @@ def run_tests(source: Path) -> None:
         run_restore_state_tests(reference, test_dir)
         run_restore_coordinator_tests(reference, test_dir)
         run_restore_acceptance_tests(reference, test_dir)
-        run_restore_cleanup_tests(reference, test_dir)        
+        run_restore_cleanup_tests(reference, test_dir)    
+        run_manifest_filename_tests(reference, test_dir)            
 
 
     # ------------------------------------------------------------------
@@ -10203,6 +10205,203 @@ def run_restore_cleanup_tests(
         and file_hash(reference) == reference_hash,
     )
 
+
+# ----------------------------------------------------------------------
+# R5B-H3 - Manifest filename validation across restoration states
+# ----------------------------------------------------------------------
+
+def run_manifest_filename_tests(
+    reference: Path,
+    test_dir: Path,
+) -> None:
+
+    print()
+    print("=" * 70)
+    print("R5B-H3 - Manifest Filename Validation")
+    print("=" * 70)
+
+    working_dir = test_dir / "manifest_filename_tests"
+    working_dir.mkdir()
+
+    reference_hash = file_hash(reference)
+
+    cases = (
+        ("R5B-H3-01", "STAGED", False),
+        ("R5B-H3-02", "RESTORING", False),
+        ("R5B-H3-03", "COMPLETED", False),
+        ("R5B-H3-04", "ACCEPTED", False),
+        ("R5B-H3-05", "COMPLETED", True),
+    )
+
+    for test_id, state, remove_staged in cases:
+
+        case_dir = working_dir / test_id
+        case_dir.mkdir()
+
+        restore_dir = case_dir / "restore"
+        restore_dir.mkdir()
+
+        operational = make_test_copy(
+            reference,
+            case_dir,
+            "operational.db",
+        )
+
+        source = make_test_copy(
+            reference,
+            case_dir,
+            "selected_backup.db",
+        )
+
+        stage_restore(
+            source,
+            operational,
+            restore_dir,
+        )
+
+        # Establish the required persistent restoration state.
+
+        if state != "STAGED":
+
+            _transition_restore_state(
+                restore_dir,
+                "RESTORING",
+            )
+
+        if state in ("COMPLETED", "ACCEPTED"):
+
+            _transition_restore_state(
+                restore_dir,
+                state,
+            )
+
+        staged_database = (
+            restore_dir / "pending_restore.db"
+        )
+
+        manifest_path = (
+            restore_dir / "pending_restore.json"
+        )
+
+        if remove_staged:
+
+            staged_database.unlink()
+
+        original_manifest = manifest_path.read_bytes()
+
+        manifest = json.loads(original_manifest)
+
+        operational_hash = file_hash(operational)
+        source_hash = file_hash(source)
+
+        staged_hash = (
+            file_hash(staged_database)
+            if staged_database.exists()
+            else None
+        )
+
+        passed = (
+            inspect_pending_restore(restore_dir) == state
+        )
+
+        # Test incorrect, empty, null and missing filenames.
+
+        for invalid_filename in (
+            "outpostx.db",
+            "another_backup.db",
+            "",
+            None,
+            "MISSING_FIELD",
+        ):
+
+            modified = manifest.copy()
+
+            if invalid_filename == "MISSING_FIELD":
+
+                modified.pop("database_file")
+
+            else:
+
+                modified["database_file"] = invalid_filename
+
+            manifest_path.write_text(
+                json.dumps(modified, indent=4),
+                encoding="utf-8",
+            )
+
+            invalid_manifest = manifest_path.read_bytes()
+
+            try:
+
+                inspect_pending_restore(restore_dir)
+
+            except RestoreError as exc:
+
+                rejected = (
+                    "Invalid pending restore database filename."
+                    in str(exc)
+                )
+
+            else:
+
+                rejected = False
+
+            # Inspection must not modify the manifest.
+
+            rejected = (
+                rejected
+                and manifest_path.read_bytes()
+                == invalid_manifest
+            )
+
+            passed = passed and rejected
+
+            print(
+                f"    {state}: {invalid_filename!r}: "
+                f"{'PASS' if rejected else 'FAIL'}"
+            )
+
+        # Restore the original valid manifest.
+
+        manifest_path.write_bytes(original_manifest)
+
+        passed = (
+            passed
+            and inspect_pending_restore(restore_dir) == state
+            and file_hash(operational) == operational_hash
+            and file_hash(source) == source_hash
+            and file_hash(reference) == reference_hash
+        )
+
+        # Verify the staged database was not modified
+        # or unexpectedly recreated.
+
+        if staged_hash is None:
+
+            passed = (
+                passed
+                and not staged_database.exists()
+            )
+
+        else:
+
+            passed = (
+                passed
+                and staged_database.is_file()
+                and file_hash(staged_database) == staged_hash
+            )
+
+        description = state
+
+        if remove_staged:
+
+            description += " (staged database removed)"
+
+        report(
+            f"{test_id} Manifest filename validation: "
+            f"{description}",
+            passed,
+        )
 
 # ----------------------------------------------------------------------
 # Program entry point

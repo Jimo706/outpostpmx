@@ -35,6 +35,7 @@ from PySide6.QtGui import QIcon
 
 from app_config import AppConfig
 from ui.main_window import MainWindow, ensure_folders_table_and_roots
+from ui.database_maintenance import process_startup_restore                 # 212
 
 from data.message_dao import MessageDAO
 from data.message_repo import MessageRepository, RepoConfig
@@ -292,8 +293,17 @@ def main() -> None:
         sys.exit(1)
 
 
-    # Core DB path
+    # Core DB path w/ #212 changes
     db_path = app_db_path(app_paths)
+
+    # #212: Process pending database restoration before
+    # initializing the operational database.
+    if not process_startup_restore(
+        db_path,
+        app_paths,
+        config,
+    ):
+        sys.exit(1)
 
     # Data layer for messages
     dao = MessageDAO(db_path)

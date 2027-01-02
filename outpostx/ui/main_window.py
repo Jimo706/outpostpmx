@@ -33,6 +33,14 @@ from services.backup_service import (                  # #212
     default_backup_filename,
     backup_database,
 )
+from services.restore_service import (                 # #212
+    RestoreError,
+    inspect_pending_restore,
+    validate_restore_compatibility,
+    stage_restore,
+    cancel_pending_restore,
+)
+
 from services.message_print_service import MessagePrintService, PrintableMessage
 from services.desktop_services import (
     open_directory,
@@ -423,9 +431,6 @@ class MainWindow(QtWidgets.QMainWindow):
             "Restore the OutpostX database from a backup"
         )
 
-        # Restore implementation pending.
-        self.action_restore_database.setEnabled(False)
-
         self.action_print_setup = QtGui.QAction("Print Set&up…", self)
         self.action_print_preview = QtGui.QAction("Print Pre&view…", self)
         self.action_print = QtGui.QAction("&Print…", self)
@@ -468,6 +473,10 @@ class MainWindow(QtWidgets.QMainWindow):
         # #212
         self.action_backup_database.triggered.connect(
             self.on_backup_database
+        )
+
+        self.action_restore_database.triggered.connect(
+            self.on_restore_database
         )
 
         self.action_print_setup.triggered.connect(self.on_print_setup)
@@ -1507,14 +1516,25 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # Create and validate the database backup.
         try:
+            self.statusbar.showMessage(
+                "Backing up OutpostX database..."
+            )
+
             QtWidgets.QApplication.setOverrideCursor(
                 QtCore.Qt.CursorShape.WaitCursor
             )
 
-            completed_path = backup_database(
-                source_path=self.db_path,
-                backup_path=backup_path,
-            )
+            try:
+                self.statusbar.repaint()
+
+                completed_path = backup_database(
+                    source_path=self.db_path,
+                    backup_path=backup_path,
+                )
+
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+                self.statusbar.clearMessage()
 
         except BackupError as exc:
             QtWidgets.QMessageBox.warning(
@@ -1523,9 +1543,6 @@ class MainWindow(QtWidgets.QMainWindow):
                 str(exc),
             )
             return
-
-        finally:
-            QtWidgets.QApplication.restoreOverrideCursor()
 
         # Remember the directory only after a successful backup.
         self.config.set(
@@ -1546,6 +1563,295 @@ class MainWindow(QtWidgets.QMainWindow):
             "Please store it in a secure location.",
         )
 
+    def on_restore_database(self) -> None:
+        """ #212
+        Prepare a database restoration for the next startup.
+
+        The operational database remains unchanged.
+        The operator controls application exit and restart.
+        """
+
+        # Check for an existing pending restoration.
+        try:
+            pending_state = inspect_pending_restore(
+                self.paths.restore_dir
+            )
+
+        except RestoreError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Database Restoration Unavailable",
+                "The pending restoration status could not "
+                "be verified.\n\n"
+                f"{exc}\n\n"
+                "No new restoration has been prepared.",
+            )
+            return
+
+        # Handle an existing pending restoration.
+        if pending_state is not None:
+            self._handle_pending_restoration(pending_state)
+            return
+
+        # Retrieve the last successful backup directory.
+        last_dir = self.config.get(
+            "Backup/last_directory", ""
+        )
+
+        backup_dir = (
+            Path(str(last_dir)).expanduser()
+            if last_dir else None
+        )
+
+        # Fall back to the standard OutpostX backup directory.
+        if backup_dir is None or not backup_dir.is_dir():
+            backup_dir = self.paths.backup_dir
+
+        # Allow the operator to select a database backup.
+        filename, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self,
+            "Restore OutpostX Database",
+            str(backup_dir),
+            "SQLite Database (*.db)",
+        )
+
+        # Operator cancelled.
+        if not filename:
+            return
+
+        backup_path = Path(filename)
+
+        # Reject selection of the operational database.
+        try:
+            if backup_path.samefile(self.db_path):
+                QtWidgets.QMessageBox.warning(
+                    self,
+                    "Database Restoration Failed",
+                    "The selected file is the operational "
+                    "OutpostX database.\n\n"
+                    "Select a separate database backup file.",
+                )
+                return
+
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Database Restoration Failed",
+                f"The selected database could not be accessed.\n\n"
+                f"{exc}",
+            )
+            return
+
+        # Validate the selected database before confirmation.
+        try:
+            self.statusbar.showMessage(
+                "Validating selected database backup..."
+            )
+
+            QtWidgets.QApplication.setOverrideCursor(
+                QtCore.Qt.CursorShape.WaitCursor
+            )
+
+            try:
+                self.statusbar.repaint()
+
+                validate_restore_compatibility(backup_path)
+
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+                self.statusbar.clearMessage()
+
+        except RestoreError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Database Restoration Failed",
+                str(exc),
+            )
+            return
+
+        # Obtain explicit operator confirmation.
+        dlg = QtWidgets.QMessageBox(self)
+        dlg.setWindowTitle(
+            "OutpostX - Confirm Database Restoration"
+        )
+        dlg.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        dlg.setText(
+            "You have selected the following database backup "
+            "for restoration:\n\n"
+            f"{backup_path}\n\n"
+            "Restoring this backup will replace your current "
+            "OutpostX database, including messages, folders, "
+            "and configuration profiles, with the contents "
+            "of the selected backup.\n\n"
+            "Changes made to your database since the selected "
+            "backup was created will not be reflected in the "
+            "restored database.\n\n"
+            "A safety backup of your current database will "
+            "be created if the database is healthy.\n\n"
+            "The restoration will take place the next time "
+            "OutpostX starts.\n\n"
+            "Before exiting OutpostX, complete any active "
+            "Send/Receive session and close all open "
+            "message windows.\n\n"
+            "Do you want to proceed?"
+        )
+
+        restore_button = dlg.addButton(
+            "Restore Database",
+            QtWidgets.QMessageBox.ButtonRole.AcceptRole,
+        )
+
+        cancel_button = dlg.addButton(
+            "Cancel",
+            QtWidgets.QMessageBox.ButtonRole.RejectRole,
+        )
+
+        dlg.setDefaultButton(cancel_button)
+        dlg.setEscapeButton(cancel_button)
+        dlg.exec()
+
+        # Proceed only with explicit restoration authorization.
+        if dlg.clickedButton() is not restore_button:
+            return
+
+        # Prepare a verified local copy for the next startup.
+        try:
+            self.statusbar.showMessage(
+                "Preparing database restoration..."
+            )
+
+            QtWidgets.QApplication.setOverrideCursor(
+                QtCore.Qt.CursorShape.WaitCursor
+            )
+
+            try:
+                self.statusbar.repaint()
+
+                stage_restore(
+                    source_path=backup_path,
+                    operational_db_path=self.db_path,
+                    restore_dir=self.paths.restore_dir,
+                )
+
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+                self.statusbar.clearMessage()
+
+        except RestoreError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "Database Restoration Failed",
+                "The selected database could not be "
+                "prepared for restoration.\n\n"
+                f"{exc}",
+            )
+            return
+
+        # Inform the operator that restoration is pending.
+        QtWidgets.QMessageBox.information(
+            self,
+            "OutpostX - Database Restoration Pending",
+            "The selected database backup has been "
+            "successfully verified and prepared "
+            "for restoration.\n\n"
+            "Your current operational database has "
+            "not been changed.\n\n"
+            "Exit OutpostX normally and restart the "
+            "application to complete the database "
+            "restoration.\n\n"
+            "Any changes made to your database before "
+            "restarting will not be included in the "
+            "restored database.",
+        )
+
+
+    def _handle_pending_restoration(
+        self,
+        pending_state: str,
+    ) -> None:
+        """ #212
+        Allow the operator to retain or cancel a staged
+        database restoration.
+        """
+
+        # Only a STAGED restoration may be cancelled.
+        if pending_state != "STAGED":
+            QtWidgets.QMessageBox.warning(
+                self,
+                "OutpostX - Database Restoration Requires Attention",
+                "An existing database restoration requires "
+                "attention.\n\n"
+                f"Restoration state: {pending_state}\n\n"
+                "Exit OutpostX normally and restart the "
+                "application to process the existing "
+                "restoration condition.\n\n"
+                "No restoration or recovery files have "
+                "been changed.",
+            )
+            return
+
+        # Allow the operator to retain or cancel the restoration.
+        dlg = QtWidgets.QMessageBox(self)
+        dlg.setWindowTitle(
+            "OutpostX - Database Restoration Pending"
+        )
+        dlg.setIcon(QtWidgets.QMessageBox.Icon.Information)
+        dlg.setText(
+            "A database restoration has already been "
+            "prepared and is scheduled for the next "
+            "OutpostX startup.\n\n"
+            "You can exit and restart OutpostX to complete "
+            "the restoration, or cancel the pending "
+            "restoration and continue using your current "
+            "database."
+        )
+
+        keep_button = dlg.addButton(
+            "Keep Pending Restoration",
+            QtWidgets.QMessageBox.ButtonRole.RejectRole,
+        )
+
+        cancel_button = dlg.addButton(
+            "Cancel Pending Restoration",
+            QtWidgets.QMessageBox.ButtonRole.ActionRole,
+        )
+
+        dlg.setDefaultButton(keep_button)
+        dlg.setEscapeButton(keep_button)
+        dlg.exec()
+
+        # Cancel only with explicit operator authorization.
+        if dlg.clickedButton() is not cancel_button:
+            return
+
+        # Cancel the pending restoration.
+        try:
+            cancel_pending_restore(
+                self.paths.restore_dir
+            )
+
+        except RestoreError as exc:
+            QtWidgets.QMessageBox.warning(
+                self,
+                "OutpostX - Restoration Cancellation Failed",
+                "The pending database restoration could "
+                "not be cancelled successfully.\n\n"
+                f"{exc}\n\n"
+                "Do not assume that the pending "
+                "restoration has been cancelled.",
+            )
+            return
+
+        # Confirm successful cancellation.
+        QtWidgets.QMessageBox.information(
+            self,
+            "OutpostX - Database Restoration Cancelled",
+            "The pending database restoration has "
+            "been successfully cancelled.\n\n"
+            "Your current operational database has "
+            "not been changed.\n\n"
+            "You may continue using OutpostX normally.",
+        )
 
     def on_delete_all(self) -> None:
         QtWidgets.QMessageBox.information(self, "Delete", "Delete all… (stub)")
